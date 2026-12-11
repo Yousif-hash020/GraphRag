@@ -213,6 +213,18 @@ def test_builds_persistent_graph_and_resolves_imported_symbols(tmp_path):
     assert result.edge_counts_by_type["DEFINES"] >= 2
     assert result.edge_counts_by_type["CONTAINS"] >= 1
     assert result.validation_results["valid"] is True
+    report = json.loads(
+        (tmp_path / "graph_report.json").read_text(encoding="utf-8")
+    )
+    assert report["relationship_statistics"][
+        "source_relationship_count"
+    ] == 3
+    assert report["relationship_statistics"][
+        "unique_relationship_id_count"
+    ] == 3
+    assert report["relationship_statistics"][
+        "relationships_without_graph_representation"
+    ] == []
     assert (tmp_path / "graph.sqlite3").is_file()
     assert (tmp_path / "graph_report.json").is_file()
 
@@ -279,6 +291,154 @@ def test_builds_persistent_graph_and_resolves_imported_symbols(tmp_path):
         documentation_chunk = store.get_node("chunk-docs")
         assert documentation_chunk is not None
         assert documentation_chunk.properties["source_type"] == "documentation"
+
+
+def test_deduplicates_semantic_import_edges_and_preserves_aliases(tmp_path):
+    _make_processed_repository(tmp_path)
+    relationships_path = tmp_path / "relationships.jsonl"
+    relationships = [
+        json.loads(line)
+        for line in relationships_path.read_text(encoding="utf-8").splitlines()
+    ]
+    first_import = relationships[0]
+    first_import["evidence"] = "from utils import calculate as calc"
+    first_import["metadata"]["import_statement"] = first_import["evidence"]
+    second_import = json.loads(json.dumps(first_import))
+    second_import["evidence"] = "from utils import calculate as compute"
+    second_import["metadata"]["import_statement"] = second_import["evidence"]
+    relationships.append(second_import)
+    _write_jsonl(relationships_path, relationships)
+    report_path = tmp_path / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["relationship_count"] = len(relationships)
+    _write_json(report_path, report)
+
+    build_knowledge_graph(tmp_path)
+    report = json.loads(
+        (tmp_path / "graph_report.json").read_text(encoding="utf-8")
+    )
+
+    edges = [
+        json.loads(line)
+        for line in (tmp_path / "edges.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
+    matching = [
+        edge
+        for edge in edges
+        if edge["relationship_type"] == "IMPORTS"
+        and edge["metadata"].get("relationship_id") == "relationship-import"
+        and edge["target_node_id"] == "entity-calculate"
+    ]
+    assert len(matching) == 1
+    assert matching[0]["metadata"]["bindings"] == [
+        {
+            "alias": "calc",
+            "imported_name": "calculate",
+            "resolution_status": "resolved_internal",
+            "target_entity_id": "entity-calculate",
+            "candidate_entity_ids": [],
+        },
+        {
+            "alias": "compute",
+            "imported_name": "calculate",
+            "resolution_status": "resolved_internal",
+            "target_entity_id": "entity-calculate",
+            "candidate_entity_ids": [],
+        },
+    ]
+    assert report["relationship_statistics"][
+        "semantic_duplicate_import_edge_count"
+    ] == 0
+    assert report["relationship_statistics"][
+        "semantic_import_edge_merge_operations"
+    ] > 0
+
+
+def test_distinct_import_relationship_ids_remain_distinct(tmp_path):
+    _make_processed_repository(tmp_path)
+    relationships_path = tmp_path / "relationships.jsonl"
+    relationships = [
+        json.loads(line)
+        for line in relationships_path.read_text(encoding="utf-8").splitlines()
+    ]
+    second_import = json.loads(json.dumps(relationships[0]))
+    second_import["relationship_id"] = "relationship-import-distinct"
+    second_import["evidence"] = "from utils import calculate as compute"
+    second_import["metadata"]["import_statement"] = second_import["evidence"]
+    relationships.append(second_import)
+    _write_jsonl(relationships_path, relationships)
+    report_path = tmp_path / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["relationship_count"] = len(relationships)
+    _write_json(report_path, report)
+
+    build_knowledge_graph(tmp_path)
+
+    edges = [
+        json.loads(line)
+        for line in (tmp_path / "edges.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
+    matching = [
+        edge
+        for edge in edges
+        if edge["relationship_type"] == "IMPORTS"
+        and edge["target_node_id"] == "entity-calculate"
+        and edge["metadata"].get("relationship_id")
+        in {"relationship-import", "relationship-import-distinct"}
+    ]
+    assert len(matching) == 2
+    assert {
+        edge["metadata"]["relationship_id"] for edge in matching
+    } == {"relationship-import", "relationship-import-distinct"}
+
+
+def test_external_import_keeps_intentional_depends_on_projection(tmp_path):
+    _make_processed_repository(tmp_path)
+    relationships_path = tmp_path / "relationships.jsonl"
+    relationships = [
+        json.loads(line)
+        for line in relationships_path.read_text(encoding="utf-8").splitlines()
+    ]
+    relationships.append(
+        _relationship(
+            "relationship-external-import",
+            "IMPORTS",
+            "src/main.py",
+            "src/main.py",
+            "vendor",
+            5,
+            evidence="import vendor",
+            metadata={"import_statement": "import vendor"},
+        )
+    )
+    _write_jsonl(relationships_path, relationships)
+    report_path = tmp_path / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["relationship_count"] = len(relationships)
+    _write_json(report_path, report)
+
+    build_knowledge_graph(tmp_path)
+
+    edges = [
+        json.loads(line)
+        for line in (tmp_path / "edges.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
+    projected = [
+        edge
+        for edge in edges
+        if edge["metadata"].get("relationship_id")
+        == "relationship-external-import"
+    ]
+    assert {edge["relationship_type"] for edge in projected} == {
+        "IMPORTS",
+        "DEPENDS_ON",
+    }
 
 
 def test_builds_empty_repository_graph(tmp_path):

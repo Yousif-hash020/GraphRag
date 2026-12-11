@@ -621,15 +621,75 @@ def get_scopes(node, source, rules):
     return list(reversed(scopes))
 
 
-def get_qualified_name(node, name, source, rules):
+def get_namespace_scope(node, source, rules):
+    """Return the active C# or PHP namespace for a syntax node."""
 
+    if rules.profile_name == "csharp":
+        scopes = []
+        current = node.parent
+        while current is not None:
+            if current.type in {
+                "namespace_declaration",
+                "file_scoped_namespace_declaration",
+            }:
+                name_node = current.child_by_field_name("name")
+                if name_node is not None:
+                    scopes.append(get_node_text(name_node, source))
+            current = current.parent
+        return ".".join(reversed(scopes))
+
+    if rules.profile_name != "php":
+        return ""
+
+    current = node.parent
+    while current is not None:
+        if current.type == "namespace_definition":
+            name_node = current.child_by_field_name("name")
+            return get_node_text(name_node, source) if name_node else ""
+        current = current.parent
+
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    active_namespace = ""
+    for candidate in root.named_children:
+        if (
+            candidate.type != "namespace_definition"
+            or candidate.start_byte > node.start_byte
+            or candidate.child_by_field_name("body") is not None
+        ):
+            continue
+        name_node = candidate.child_by_field_name("name")
+        active_namespace = (
+            get_node_text(name_node, source) if name_node else ""
+        )
+    return active_namespace
+
+
+def get_qualified_parent_scope(node, source, rules):
+    scopes = get_scopes(node, source, rules)
+    if not scopes:
+        return None
+    qualified_scopes = ".".join(scopes)
+    namespace = get_namespace_scope(node, source, rules)
+    if namespace:
+        separator = "\\" if rules.profile_name == "php" else "."
+        return f"{namespace}{separator}{qualified_scopes}"
+    return qualified_scopes
+
+
+def get_qualified_name(node, name, source, rules):
     scopes = get_scopes(
         node,
         source,
         rules,
     )
-
-    return ".".join(scopes + [name])
+    qualified_scopes = ".".join(scopes + [name])
+    namespace = get_namespace_scope(node, source, rules)
+    if namespace:
+        separator = "\\" if rules.profile_name == "php" else "."
+        return f"{namespace}{separator}{qualified_scopes}"
+    return qualified_scopes
 
 
 def infer_entity_type(node, rules):
@@ -1076,9 +1136,11 @@ def _extract_variables(
         if declaration_text.startswith("const ")
         else "variable"
     )
-    parent_scope = ".".join(
-        get_scopes(node, source, rules)
-    ) or None
+    parent_scope = get_qualified_parent_scope(
+        node,
+        source,
+        rules,
+    )
     qualified_name = ".".join(
         part
         for part in (parent_scope, name)
@@ -1395,9 +1457,11 @@ def extract_entities(parsed) -> ExtractionResult:
             )
 
             entity_type = infer_entity_type(node, rules)
-            parent_scope = ".".join(
-                get_scopes(node, source, rules)
-            ) or None
+            parent_scope = get_qualified_parent_scope(
+                node,
+                source,
+                rules,
+            )
             entity_start_line = node.start_point.row + 1
             entity_source = _entity_source(node, source)
             entity_bases = get_base_types(node, source)

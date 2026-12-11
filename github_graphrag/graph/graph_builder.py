@@ -172,10 +172,12 @@ def build_knowledge_graph(
 
     nodes_by_id: dict[str, GraphNode] = {}
     edges_by_id: dict[str, GraphEdge] = {}
+    semantic_import_edges: dict[tuple[str, str, str, str], str] = {}
     validation_errors: list[dict[str, Any]] = []
     validation_warnings: list[dict[str, Any]] = []
     duplicate_node_ids: list[str] = []
     duplicate_edge_ids: list[str] = []
+    merged_semantic_import_duplicates = 0
 
     def add_node(node: GraphNode) -> None:
         previous = nodes_by_id.get(node.node_id)
@@ -184,7 +186,88 @@ def build_knowledge_graph(
         elif previous != node:
             duplicate_node_ids.append(node.node_id)
 
+    def import_binding_metadata(
+        metadata: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        merged = dict(metadata)
+        binding_fields = {
+            "alias": "alias",
+            "imported_name": "imported_name",
+            "binding_resolution_status": "resolution_status",
+            "binding_target_entity_id": "target_entity_id",
+            "binding_candidate_entity_ids": "candidate_entity_ids",
+        }
+        binding = {
+            target: merged.pop(source)
+            for source, target in binding_fields.items()
+            if source in merged
+        }
+        return merged, binding
+
     def add_edge(edge: GraphEdge) -> None:
+        nonlocal merged_semantic_import_duplicates
+        relationship_id = edge.metadata.get("relationship_id")
+        semantic_key = (
+            relationship_id,
+            edge.relationship_type,
+            edge.source_node_id,
+            edge.target_node_id,
+        )
+        if edge.relationship_type == "IMPORTS" and relationship_id:
+            canonical_id = semantic_import_edges.get(semantic_key)
+            if canonical_id is None:
+                canonical_id = _edge_id(
+                    repository_id,
+                    edge.source_node_id,
+                    edge.target_node_id,
+                    edge.relationship_type,
+                    relationship_id,
+                    "semantic",
+                )
+                semantic_import_edges[semantic_key] = canonical_id
+                metadata, binding = import_binding_metadata(edge.metadata)
+                if binding:
+                    metadata["bindings"] = [binding]
+                edge = GraphEdge(
+                    edge_id=canonical_id,
+                    source_node_id=edge.source_node_id,
+                    target_node_id=edge.target_node_id,
+                    relationship_type=edge.relationship_type,
+                    resolution_status=edge.resolution_status,
+                    evidence=edge.evidence,
+                    source_file=edge.source_file,
+                    source_line=edge.source_line,
+                    metadata=metadata,
+                )
+            previous = edges_by_id.get(canonical_id)
+            if previous is not None:
+                merged_semantic_import_duplicates += 1
+                metadata = dict(previous.metadata)
+                _, binding = import_binding_metadata(edge.metadata)
+                bindings = list(metadata.get("bindings", []))
+                if binding and binding not in bindings:
+                    bindings.append(binding)
+                metadata["bindings"] = sorted(
+                    bindings,
+                    key=lambda item: (
+                        item.get("alias", ""),
+                        item.get("imported_name", ""),
+                        item.get("target_entity_id", ""),
+                    ),
+                )
+                edges_by_id[canonical_id] = GraphEdge(
+                    edge_id=canonical_id,
+                    source_node_id=previous.source_node_id,
+                    target_node_id=previous.target_node_id,
+                    relationship_type=previous.relationship_type,
+                    resolution_status=previous.resolution_status,
+                    evidence=previous.evidence,
+                    source_file=previous.source_file,
+                    source_line=previous.source_line,
+                    metadata=metadata,
+                )
+                return
+
         previous = edges_by_id.get(edge.edge_id)
         if previous is None:
             edges_by_id[edge.edge_id] = edge
@@ -829,6 +912,12 @@ def build_knowledge_graph(
                             "relationship_id": relationship_id,
                             "imported_name": binding.get("imported_name"),
                             "alias": binding.get("alias"),
+                            "binding_resolution_status": binding_status,
+                            "binding_target_entity_id": binding_target_id,
+                            "binding_candidate_entity_ids": binding.get(
+                                "candidate_entity_ids",
+                                [],
+                            ),
                         },
                     )
                 )
@@ -867,6 +956,28 @@ def build_knowledge_graph(
             "kind": "duplicate_edge_id",
             "edge_id": edge_id,
         } for edge_id in sorted(set(duplicate_edge_ids)))
+
+    semantic_import_counts = Counter(
+        (
+            edge.metadata["relationship_id"],
+            edge.relationship_type,
+            edge.source_node_id,
+            edge.target_node_id,
+        )
+        for edge in edges
+        if edge.relationship_type == "IMPORTS"
+        and edge.metadata.get("relationship_id")
+    )
+    semantic_duplicate_count = sum(
+        count - 1
+        for count in semantic_import_counts.values()
+        if count > 1
+    )
+    if semantic_duplicate_count:
+        validation_errors.append({
+            "kind": "duplicate_semantic_import_edges",
+            "count": semantic_duplicate_count,
+        })
 
     node_ids = {node.node_id for node in nodes}
     for edge in edges:
@@ -911,6 +1022,7 @@ def build_knowledge_graph(
     edge_counts = _count_by_type(edges, "relationship_type")
     duration = time.perf_counter() - started_at
     binding_status_counts: dict[str, Counter[str]] = {}
+    binding_reason_counts: dict[str, Counter[str]] = {}
     relationship_status_counts: Counter[str] = Counter()
     language_status_counts: dict[str, Counter[str]] = {}
     for relationship in relationships:
@@ -930,6 +1042,9 @@ def build_knowledge_graph(
             [],
         ):
             counts[binding.get("resolution_status", "unknown")] += 1
+            reason = binding.get("resolution_reason")
+            if reason:
+                binding_reason_counts.setdefault(language, Counter())[reason] += 1
     resolution_by_language = {
         language: {
             "total_relationships": sum(counts.values()),
@@ -950,6 +1065,29 @@ def build_knowledge_graph(
         }
         for language, counts in sorted(language_status_counts.items())
     }
+    represented_relationship_ids = {
+        edge.metadata["relationship_id"]
+        for edge in edges
+        if edge.metadata.get("relationship_id")
+    }
+    source_relationship_ids = {
+        relationship.get("relationship_id")
+        for relationship in relationships
+        if relationship.get("relationship_id")
+    }
+    resolution_reason_counts = Counter(
+        relationship.get("metadata", {}).get("resolution_reason")
+        for relationship in relationships
+        if relationship.get("metadata", {}).get("resolution_reason")
+    )
+    relationship_counts_by_type = Counter(
+        relationship.get("relationship_type", "unknown")
+        for relationship in relationships
+    )
+    provenance_edge_count = sum(
+        bool(edge.metadata.get("relationship_id"))
+        for edge in edges
+    )
     artifact_paths = {
         "entities.jsonl": str(entities_path),
         "relationships.jsonl": str(relationships_path),
@@ -975,6 +1113,13 @@ def build_knowledge_graph(
             "relationship_status_counts": dict(
                 sorted(relationship_status_counts.items())
             ),
+            "resolution_reason_counts": dict(
+                sorted(resolution_reason_counts.items())
+            ),
+            "binding_resolution_reasons_by_language": {
+                language: dict(sorted(counts.items()))
+                for language, counts in sorted(binding_reason_counts.items())
+            },
             "unresolved_relationship_count": len(unresolved_relationships),
             "unresolved_relationship_ids": sorted(
                 item for item in unresolved_relationships if item
@@ -989,6 +1134,22 @@ def build_knowledge_graph(
             ),
             "unresolved_symbol_nodes": sum(
                 node.node_type == "UnresolvedSymbol" for node in nodes
+            ),
+        },
+        "relationship_statistics": {
+            "source_relationship_count": len(relationships),
+            "unique_relationship_id_count": len(source_relationship_ids),
+            "relationship_counts_by_type": dict(
+                sorted(relationship_counts_by_type.items())
+            ),
+            "provenance_linked_edge_count": provenance_edge_count,
+            "derived_edge_count": len(edges) - provenance_edge_count,
+            "relationships_without_graph_representation": sorted(
+                source_relationship_ids - represented_relationship_ids
+            ),
+            "semantic_duplicate_import_edge_count": semantic_duplicate_count,
+            "semantic_import_edge_merge_operations": (
+                merged_semantic_import_duplicates
             ),
         },
         "validation_results": validation_results,

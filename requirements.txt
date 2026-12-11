@@ -1,6 +1,7 @@
 
 # Gemini AI
 google-genai
+httpx
 
 # Environment and configuration
 python-dotenv
