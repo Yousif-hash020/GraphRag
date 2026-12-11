@@ -10,7 +10,6 @@ from github_graphrag.parsing.language_registry import (
     detect_language,
 )
 
-
 # Create one shared language pack.
 _language_pack = Pack.new()
 
@@ -49,6 +48,16 @@ def get_language_parser(language: str):
             ) from exc
 
     return _parser_state.parsers[language]
+
+
+def is_language_available(language: str) -> bool:
+    """Return whether the installed language pack provides this grammar."""
+
+    try:
+        get_language_parser(language)
+    except RuntimeError:
+        return False
+    return True
 
 
 def parse_source(

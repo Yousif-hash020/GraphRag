@@ -64,7 +64,7 @@ def test_processes_code_documents_and_classifications(
 
     def detect_language(file_path: Path) -> str | None:
         if file_path.suffix == ".vue":
-            return "vue"
+            return "unsupported_fixture_language"
         return original_detect_language(file_path)
 
     monkeypatch.setattr(
@@ -136,6 +136,12 @@ def test_routes_code_and_documentation_and_writes_artifacts(
     assert result.report["code_chunks"] > 0
     assert result.report["documentation_chunks"] > 0
     assert result.report["unique_files"] == 2
+    assert result.report["language_capabilities"]["python"][
+        "files_parsed"
+    ] == 1
+    assert result.report["language_capabilities"]["python"][
+        "entities_extracted"
+    ] == 1
     assert all(
         chunk.file_path in {"app.py", "README.md"}
         for chunk in result.chunks

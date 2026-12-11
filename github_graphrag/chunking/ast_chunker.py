@@ -1,16 +1,14 @@
 
 import hashlib
-
 from dataclasses import dataclass
 from pathlib import Path
 
-from github_graphrag.parsing.parser import ParsedFile
 from github_graphrag.parsing.entity_extractor import (
-    ExtractionResult,
     LANGUAGE_RULES,
+    ExtractionResult,
     normalize_language,
 )
-
+from github_graphrag.parsing.parser import ParsedFile
 
 # ============================================================
 # 1. CODE CHUNK DATA MODEL
@@ -37,6 +35,9 @@ class CodeChunk:
     total_parts: int
 
     estimated_tokens: int
+    entity_id: str | None = None
+    parent_scope: str | None = None
+    signature: str | None = None
 
 
 # ============================================================
@@ -58,8 +59,11 @@ CONTAINER_TYPES = {
 BODY_TYPES = {
     "block",
     "class_body",
+    "interface_body",
     "declaration_list",
     "field_declaration_list",
+    "struct_type",
+    "interface_type",
 }
 
 
@@ -109,6 +113,16 @@ def get_container_body(node):
 
     if body is not None:
         return body
+
+    if node.type == "type_spec":
+        return next(
+            (
+                child
+                for child in node.named_children
+                if child.type in {"struct_type", "interface_type"}
+            ),
+            None,
+        )
 
     for child in node.named_children:
 
@@ -409,6 +423,143 @@ def split_large_entity(
     return chunks
 
 
+def split_generic_ast_node(
+    parsed: ParsedFile,
+    entity,
+    max_chars: int,
+    overlap_chars: int,
+):
+    """Split generic-profile chunks at named Tree-sitter node boundaries."""
+
+    source = parsed.source_bytes
+    expected_source = entity.source_code or ""
+    matching_node = next(
+        (
+            node
+            for node in walk_tree(parsed.tree.root_node)
+            if node.type == entity.signature
+            and node.start_point.row + 1 == entity.start_line
+            and node.end_point.row + 1 == entity.end_line
+            and get_node_text(node, source) == expected_source
+        ),
+        None,
+    )
+
+    if matching_node is None:
+        return split_large_entity(
+            expected_source,
+            entity.start_line,
+            max_chars,
+            overlap_chars,
+        )
+
+    def split_node(node):
+        node_text = get_node_text(node, source)
+        node_start_line = node.start_point.row + 1
+        if len(node_text) <= max_chars:
+            end_line = (
+                node_start_line
+                + node_text.count("\n")
+                - int(node_text.endswith("\n"))
+            )
+            return [(node_text, node_start_line, max(node_start_line, end_line))]
+
+        children = node.named_children
+        if not children:
+            return split_large_entity(
+                node_text,
+                node_start_line,
+                max_chars,
+                overlap_chars,
+            )
+
+        atoms = []
+        cursor = node.start_byte
+        for child in children:
+            if child.start_byte > cursor:
+                gap = source[cursor:child.start_byte].decode(
+                    "utf-8",
+                    errors="replace",
+                )
+                if gap:
+                    gap_start = (
+                        node_start_line
+                        + source[node.start_byte:cursor].count(b"\n")
+                    )
+                    gap_end = (
+                        gap_start
+                        + gap.count("\n")
+                        - int(gap.endswith("\n"))
+                    )
+                    atoms.append(
+                        (gap, gap_start, max(gap_start, gap_end))
+                    )
+
+            atoms.extend(split_node(child))
+            cursor = child.end_byte
+
+        if cursor < node.end_byte:
+            tail = source[cursor:node.end_byte].decode(
+                "utf-8",
+                errors="replace",
+            )
+            if tail:
+                tail_start = (
+                    node_start_line
+                    + source[node.start_byte:cursor].count(b"\n")
+                )
+                tail_end = (
+                    tail_start
+                    + tail.count("\n")
+                    - int(tail.endswith("\n"))
+                )
+                atoms.append(
+                    (tail, tail_start, max(tail_start, tail_end))
+                )
+
+        combined = []
+        current_text = ""
+        current_start = 0
+        current_end = 0
+        for atom_text, atom_start, atom_end in atoms:
+            if current_text and len(current_text) + len(atom_text) > max_chars:
+                combined.append(
+                    (current_text, current_start, current_end)
+                )
+                overlap = (
+                    current_text[-overlap_chars:]
+                    if overlap_chars
+                    else ""
+                )
+                if len(overlap) + len(atom_text) > max_chars:
+                    overlap = overlap[
+                        len(overlap) + len(atom_text) - max_chars:
+                    ]
+                current_start = (
+                    current_end
+                    - overlap.count("\n")
+                )
+                current_text = overlap
+                current_end = max(
+                    current_start,
+                    atom_start,
+                )
+
+            if not current_text:
+                current_start = atom_start
+            current_text += atom_text
+            current_end = max(current_end, atom_end)
+
+        if current_text:
+            combined.append(
+                (current_text, current_start, current_end)
+            )
+
+        return combined
+
+    return split_node(matching_node)
+
+
 # ============================================================
 # 7. GENERATE DETERMINISTIC CHUNK ID
 # ============================================================
@@ -543,7 +694,7 @@ def chunk_code_file(
             start_line = entity.start_line
             end_line = entity.end_line
 
-            content = "".join(
+            content = entity.source_code or "".join(
                 lines[start_line - 1:end_line]
             )
 
@@ -558,6 +709,9 @@ def chunk_code_file(
                 "content": content,
                 "start_line": start_line,
                 "end_line": end_line,
+                "entity_id": entity.entity_id,
+                "parent_scope": entity.parent_scope,
+                "signature": entity.signature,
             }
         )
 
@@ -575,6 +729,9 @@ def chunk_code_file(
                 "content": source,
                 "start_line": 1,
                 "end_line": len(lines),
+                "entity_id": None,
+                "parent_scope": None,
+                "signature": None,
             }
         )
 
@@ -586,12 +743,24 @@ def chunk_code_file(
 
     for entity in entity_records:
 
-        pieces = split_large_entity(
-            text=entity["content"],
-            start_line=entity["start_line"],
-            max_chars=max_chars,
-            overlap_chars=overlap_chars,
-        )
+        if entity["entity_type"] == "syntax_node":
+            pieces = split_generic_ast_node(
+                parsed,
+                next(
+                    item
+                    for item in extraction.entities
+                    if item.entity_id == entity["entity_id"]
+                ),
+                max_chars,
+                overlap_chars,
+            )
+        else:
+            pieces = split_large_entity(
+                text=entity["content"],
+                start_line=entity["start_line"],
+                max_chars=max_chars,
+                overlap_chars=overlap_chars,
+            )
 
         total_parts = len(pieces)
 
@@ -667,6 +836,9 @@ def chunk_code_file(
                     estimated_tokens=estimate_tokens(
                         final_content
                     ),
+                    entity_id=entity["entity_id"],
+                    parent_scope=entity["parent_scope"],
+                    signature=entity["signature"],
                 )
             )
 

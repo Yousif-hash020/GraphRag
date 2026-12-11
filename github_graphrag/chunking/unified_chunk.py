@@ -1,10 +1,10 @@
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Sequence
+from typing import Literal
 
 from github_graphrag.chunking.ast_chunker import CodeChunk
 from github_graphrag.parsing.document_chunker import DocumentChunk
-
 
 # ============================================================
 # 1. UNIFIED REPOSITORY CHUNK MODEL
@@ -39,6 +39,9 @@ class RepositoryChunk:
     document_format: str | None = None
     section_title: str | None = None
     section_path: tuple[str, ...] = ()
+    entity_id: str | None = None
+    parent_scope: str | None = None
+    signature: str | None = None
 
     def to_payload(self) -> dict:
         """Convert chunk metadata into a vector database payload."""
@@ -62,6 +65,9 @@ class RepositoryChunk:
             "qualified_name": self.qualified_name,
             "document_format": self.document_format,
             "section_title": self.section_title,
+            "entity_id": self.entity_id,
+            "parent_scope": self.parent_scope,
+            "signature": self.signature,
         }
 
         payload.update({
@@ -108,6 +114,9 @@ def normalize_code_chunk(
         entity_type=chunk.entity_type,
         entity_name=chunk.entity_name,
         qualified_name=chunk.qualified_name,
+        entity_id=chunk.entity_id,
+        parent_scope=chunk.parent_scope,
+        signature=chunk.signature,
     )
 
 

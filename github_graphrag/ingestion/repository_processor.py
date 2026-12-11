@@ -35,15 +35,18 @@ from github_graphrag.parsing.document_chunker import (
     detect_document_format,
 )
 from github_graphrag.parsing.entity_extractor import (
-    LANGUAGE_RULES,
     extract_entities,
+    get_language_profile,
     normalize_language,
 )
 from github_graphrag.parsing.language_registry import (
     DOCUMENTATION_EXTENSIONS,
     detect_language,
 )
-from github_graphrag.parsing.parser import parse_source
+from github_graphrag.parsing.parser import (
+    is_language_available,
+    parse_source,
+)
 
 LOGGER = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +60,7 @@ REUSABLE_STATUSES = {
     "oversized",
     "skipped",
 }
+PROCESSOR_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -291,6 +295,8 @@ def _manifest_entry(
     is_oversized: bool = False,
     error: dict[str, str] | None = None,
     skip_reason: str | None = None,
+    extraction_summary: dict[str, Any] | None = None,
+    unsupported_reason: str | None = None,
 ) -> dict[str, Any]:
     entry = {
         "relative_path": file_info.relative_path,
@@ -310,6 +316,10 @@ def _manifest_entry(
         entry["error"] = error
     if skip_reason is not None:
         entry["skip_reason"] = skip_reason
+    if extraction_summary is not None:
+        entry["extraction_summary"] = extraction_summary
+    if unsupported_reason is not None:
+        entry["unsupported_reason"] = unsupported_reason
 
     return entry
 
@@ -325,6 +335,128 @@ def _processing_error(
         "error_type": type(exception).__name__,
         "message": str(exception),
     }
+
+
+def _build_language_capabilities(
+    files: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    capabilities: dict[str, dict[str, Any]] = {}
+    metric_fields = (
+        "files_parsed",
+        "entities_extracted",
+        "imports_extracted",
+        "calls_extracted",
+        "relationships_extracted",
+        "chunks_generated",
+    )
+
+    for entry in files.values():
+        language = entry.get("detected_language")
+        if not language:
+            continue
+
+        normalized_language = normalize_language(language)
+        profile = get_language_profile(normalized_language)
+        capability = capabilities.setdefault(
+            normalized_language,
+            {
+                "files_discovered": 0,
+                "files_parsed": 0,
+                "syntax_error_files": 0,
+                "syntax_errors": 0,
+                "entities_extracted": 0,
+                "imports_extracted": 0,
+                "calls_extracted": 0,
+                "relationships_extracted": 0,
+                "chunks_generated": 0,
+                "profile_used": profile.profile_name,
+                "generic_fallback_used": profile.generic_fallback,
+                "entity_extraction_supported": not profile.generic_fallback,
+                "generic_syntax_entity_extraction_supported": (
+                    profile.generic_fallback
+                ),
+                "function_extraction_supported": any(
+                    entity_type in {"function", "method"}
+                    for entity_type in profile.definitions.values()
+                ),
+                "class_extraction_supported": any(
+                    entity_type in {
+                        "class",
+                        "interface",
+                        "struct",
+                        "enum",
+                        "trait",
+                        "type",
+                    }
+                    for entity_type in profile.definitions.values()
+                ),
+                "import_extraction_supported": bool(profile.imports)
+                or normalized_language == "ruby",
+                "function_and_class_extraction_supported": (
+                    any(
+                        entity_type in {"function", "method"}
+                        for entity_type in profile.definitions.values()
+                    )
+                    and any(
+                        entity_type in {
+                            "class",
+                            "interface",
+                            "struct",
+                            "enum",
+                            "trait",
+                            "type",
+                        }
+                        for entity_type in profile.definitions.values()
+                    )
+                ),
+                "relationship_extraction_supported": bool(
+                    profile.definitions
+                    or profile.imports
+                    or profile.calls
+                    or profile.generic_fallback
+                ),
+                "call_extraction_supported": bool(profile.calls),
+                "unsupported": False,
+                "unsupported_reason": None,
+                "parser_available": False,
+                "syntax_aware_chunking_supported": False,
+            },
+        )
+        capability["files_discovered"] += 1
+        summary = entry.get("extraction_summary", {})
+
+        for field_name in metric_fields:
+            capability[field_name] += int(
+                summary.get(field_name, 0)
+            )
+        capability["parser_available"] = (
+            capability["parser_available"]
+            or bool(summary.get("files_parsed", 0))
+        )
+        capability["syntax_aware_chunking_supported"] = (
+            capability["syntax_aware_chunking_supported"]
+            or bool(summary.get("files_parsed", 0))
+        )
+
+        capability["syntax_error_files"] += int(
+            summary.get("syntax_errors", 0) > 0
+        )
+        capability["syntax_errors"] += int(
+            summary.get("syntax_errors", 0)
+        )
+        capability["generic_fallback_used"] = (
+            capability["generic_fallback_used"]
+            or bool(summary.get("generic_fallback_used", False))
+        )
+        if summary.get("profile_used"):
+            capability["profile_used"] = summary["profile_used"]
+        if entry.get("processing_status") == "unsupported_language":
+            capability["unsupported"] = True
+            capability["unsupported_reason"] = entry.get(
+                "unsupported_reason"
+            )
+
+    return dict(sorted(capabilities.items()))
 
 
 def _to_jsonl(chunks: list[RepositoryChunk]) -> str:
@@ -402,6 +534,8 @@ def process_repository(
     current_options = asdict(selected_options)
     may_reuse = (
         not full_rebuild
+        and previous_manifest.get("processor_version")
+        == PROCESSOR_VERSION
         and previous_manifest.get("repository_id") == selected_id
         and previous_manifest.get("repository_path")
         == str(repository_path)
@@ -527,6 +661,14 @@ def process_repository(
             )
             continue
 
+        detected_language = (
+            None
+            if file_info.extension in DOCUMENTATION_EXTENSIONS
+            else detect_language(file_info.absolute_path)
+        )
+        if detected_language:
+            detected_languages.add(detected_language)
+
         oversized = actual_size > selected_options.max_file_size_bytes
         binary = is_binary_file(file_info.absolute_path, sample=sample)
         existing_hash = (
@@ -588,6 +730,7 @@ def process_repository(
                 status="binary",
                 content_hash=content_hash,
                 file_size_bytes=actual_size,
+                detected_language=detected_language,
                 is_binary=True,
                 is_oversized=oversized,
             )
@@ -599,25 +742,17 @@ def process_repository(
                 status="oversized",
                 content_hash=content_hash,
                 file_size_bytes=actual_size,
+                detected_language=detected_language,
                 is_oversized=True,
             )
             continue
 
-        detected_language = None
         document_format = None
 
         if file_info.extension in DOCUMENTATION_EXTENSIONS:
             document_format = detect_document_format(
                 file_info.absolute_path
             )
-        else:
-            detected_language = detect_language(
-                file_info.absolute_path
-            )
-
-        if detected_language:
-            detected_languages.add(detected_language)
-
         if document_format is None and detected_language is None:
             manifest_files[relative_path] = _manifest_entry(
                 file_info,
@@ -696,19 +831,35 @@ def process_repository(
                 )
             continue
 
-        normalized_language = normalize_language(
-            detected_language
-        )
-        if normalized_language not in LANGUAGE_RULES:
+        normalized_language = normalize_language(detected_language)
+        profile = get_language_profile(normalized_language)
+        if not is_language_available(normalized_language):
+            unsupported_reason = (
+                "Tree-sitter grammar is not available in the installed "
+                f"language pack: {normalized_language}"
+            )
             manifest_files[relative_path] = _manifest_entry(
                 file_info,
                 status="unsupported_language",
                 content_hash=content_hash,
                 file_size_bytes=actual_size,
                 detected_language=detected_language,
+                extraction_summary={
+                    "profile_used": profile.profile_name,
+                    "generic_fallback_used": profile.generic_fallback,
+                    "files_parsed": 0,
+                    "syntax_errors": 0,
+                    "entities_extracted": 0,
+                    "imports_extracted": 0,
+                    "calls_extracted": 0,
+                    "relationships_extracted": 0,
+                    "chunks_generated": 0,
+                },
+                unsupported_reason=unsupported_reason,
             )
             continue
 
+        parsed = None
         try:
             parsed = parse_source(
                 source=content,
@@ -726,6 +877,21 @@ def process_repository(
                 overlap_tokens=selected_options.overlap_tokens,
             )
             generated_code_chunks.extend(code_chunks)
+            extraction_summary = {
+                "profile_used": extraction.profile_name,
+                "generic_fallback_used": (
+                    extraction.generic_fallback_used
+                ),
+                "files_parsed": 1,
+                "syntax_errors": int(parsed.has_error),
+                "entities_extracted": len(extraction.entities),
+                "imports_extracted": len(extraction.imports),
+                "calls_extracted": len(extraction.calls),
+                "relationships_extracted": len(
+                    extraction.relationships
+                ),
+                "chunks_generated": len(code_chunks),
+            }
 
             if parsed.has_error:
                 syntax_error_paths.append(relative_path)
@@ -740,8 +906,22 @@ def process_repository(
                 file_size_bytes=actual_size,
                 detected_language=detected_language,
                 chunk_count=len(code_chunks),
+                extraction_summary=extraction_summary,
             )
         except Exception as exc:
+            extraction_summary = {
+                "profile_used": profile.profile_name,
+                "generic_fallback_used": profile.generic_fallback,
+                "files_parsed": int(parsed is not None),
+                "syntax_errors": int(
+                    parsed is not None and parsed.has_error
+                ),
+                "entities_extracted": 0,
+                "imports_extracted": 0,
+                "calls_extracted": 0,
+                "relationships_extracted": 0,
+                "chunks_generated": 0,
+            }
             error = _processing_error(
                 relative_path,
                 "code_processing",
@@ -755,6 +935,7 @@ def process_repository(
                 file_size_bytes=actual_size,
                 detected_language=detected_language,
                 error=error,
+                extraction_summary=extraction_summary,
             )
             LOGGER.exception(
                 "Failed to process repository source file",
@@ -818,11 +999,14 @@ def process_repository(
             path
         )
 
-    processed_languages = sorted({
-        chunk.language
-        for chunk in chunks
-        if chunk.source_type == "code" and chunk.language
-    })
+    language_capabilities = _build_language_capabilities(
+        manifest_files
+    )
+    processed_languages = sorted(
+        language
+        for language, capability in language_capabilities.items()
+        if capability["files_parsed"] > 0
+    )
     document_formats = sorted({
         entry["document_format"]
         for entry in manifest_files.values()
@@ -833,6 +1017,7 @@ def process_repository(
 
     manifest = {
         "schema_version": 1,
+        "processor_version": PROCESSOR_VERSION,
         "repository_id": selected_id,
         "repository_path": str(repository_path),
         "generated_at": _utc_timestamp(),
@@ -892,6 +1077,7 @@ def process_repository(
         ],
         "languages_detected": sorted(detected_languages),
         "languages_processed": processed_languages,
+        "language_capabilities": language_capabilities,
         "documentation_formats": document_formats,
         "processing_duration_seconds": round(duration, 6),
         "files_reprocessed": reprocessed_files,
