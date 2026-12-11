@@ -1,0 +1,32 @@
+
+# Gemini AI
+google-genai
+
+# Environment and configuration
+python-dotenv
+pydantic-settings
+
+# GitHub repository ingestion
+gitpython
+
+# Code parsing
+tree-sitter
+tree-sitter-language-pack
+
+# Vector database
+qdrant-client
+
+# Graph database and processing
+neo4j
+networkx
+
+# Utilities
+tenacity
+pyyaml
+typer
+rich
+
+# Development and testing
+pytest
+pytest-cov
+ruff
