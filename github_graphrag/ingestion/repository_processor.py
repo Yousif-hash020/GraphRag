@@ -35,6 +35,9 @@ from github_graphrag.parsing.document_chunker import (
     detect_document_format,
 )
 from github_graphrag.parsing.entity_extractor import (
+    CodeEntity,
+    CodeRelationship,
+    ImportReference,
     extract_entities,
     get_language_profile,
     normalize_language,
@@ -60,7 +63,7 @@ REUSABLE_STATUSES = {
     "oversized",
     "skipped",
 }
-PROCESSOR_VERSION = 2
+PROCESSOR_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -280,6 +283,218 @@ def _load_chunks(path: Path) -> list[RepositoryChunk]:
         ) from exc
 
     return chunks
+
+
+def _load_jsonl_records(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+
+    records = []
+    try:
+        with path.open("r", encoding="utf-8") as source:
+            for line_number, line in enumerate(source, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Invalid JSONL record at {path}:{line_number}: {exc}"
+                    ) from exc
+                if not isinstance(record, dict):
+                    raise TypeError(
+                        f"JSONL record must be an object at "
+                        f"{path}:{line_number}"
+                    )
+                records.append(record)
+    except OSError as exc:
+        raise ValueError(f"Could not read JSONL file {path}: {exc}") from exc
+
+    return records
+
+
+def _to_jsonl_records(records: list[dict[str, Any]]) -> str:
+    return "".join(
+        json.dumps(
+            record,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        + "\n"
+        for record in records
+    )
+
+
+def _entity_payloads(
+    entities: list[CodeEntity],
+    *,
+    repository_id: str,
+    relative_path: str,
+    source_hash: str,
+    profile_name: str,
+    generic_fallback_used: bool,
+) -> list[dict[str, Any]]:
+    payloads = []
+    for entity in entities:
+        if not entity.entity_id:
+            raise ValueError(
+                f"Extracted entity has no stable ID: "
+                f"{relative_path}:{entity.start_line} {entity.name}"
+            )
+        payload = asdict(entity)
+        payload.update({
+            "repository_id": repository_id,
+            "file_path": relative_path,
+            "source_hash": source_hash,
+            "profile_name": profile_name,
+            "metadata": {
+                "generic_fallback_used": generic_fallback_used,
+            },
+        })
+        payloads.append(payload)
+
+    return payloads
+
+
+def _find_entity_record(
+    name: str,
+    entities: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    matches = [
+        entity
+        for entity in entities
+        if entity["qualified_name"] == name
+    ]
+    if not matches:
+        simple_name = name.rsplit(".", 1)[-1]
+        matches = [
+            entity
+            for entity in entities
+            if entity["name"] == simple_name
+        ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _relationship_payloads(
+    relationships: list[CodeRelationship],
+    entities: list[dict[str, Any]],
+    imports: list[ImportReference],
+    *,
+    repository_id: str,
+    relative_path: str,
+    language: str,
+    source_hash: str,
+    profile_name: str,
+) -> list[dict[str, Any]]:
+    import_by_line = {
+        reference.start_line: reference for reference in imports
+    }
+    payloads_by_id: dict[str, dict[str, Any]] = {}
+    status_priority = {
+        "resolved": 0,
+        "builtin": 1,
+        "external_dependency": 2,
+        "unresolved_internal": 3,
+        "unknown": 4,
+        "unresolved": 5,
+    }
+
+    for relationship in relationships:
+        source_entity = (
+            None
+            if relationship.source == relative_path
+            else _find_entity_record(relationship.source, entities)
+        )
+        target_entity = (
+            _find_entity_record(relationship.target, entities)
+            if relationship.relationship_type != "IMPORTS"
+            else None
+        )
+        reference = (
+            import_by_line.get(relationship.start_line)
+            if relationship.relationship_type == "IMPORTS"
+            else None
+        )
+        metadata: dict[str, Any] = {
+            "profile_name": profile_name,
+            "source_hash": source_hash,
+            "extraction_resolution_status": (
+                relationship.resolution_status
+            ),
+            "extraction_target_entity_id": (
+                target_entity.get("entity_id") if target_entity else None
+            ),
+            "extraction_target_file": (
+                target_entity.get("file_path") if target_entity else None
+            ),
+            "extraction_target_line": (
+                target_entity.get("start_line") if target_entity else None
+            ),
+        }
+        if reference is not None:
+            metadata.update({
+                "import_type": reference.import_type,
+                "imported_items": list(reference.imported_items),
+                "import_statement": reference.statement,
+            })
+
+        payload: dict[str, Any] = {
+            "repository_id": repository_id,
+            "source_entity_id": (
+                source_entity.get("entity_id") if source_entity else None
+            ),
+            "source_name": relationship.source,
+            "relationship_type": relationship.relationship_type,
+            "target_entity_id": (
+                target_entity.get("entity_id") if target_entity else None
+            ),
+            "target_name": relationship.target,
+            "source_file": relative_path,
+            "target_file": (
+                target_entity.get("file_path") if target_entity else None
+            ),
+            "language": language,
+            "source_line": relationship.start_line,
+            "target_line": (
+                target_entity.get("start_line") if target_entity else None
+            ),
+            "resolution_status": relationship.resolution_status,
+            "evidence": relationship.evidence,
+            "metadata": metadata,
+        }
+        identity = {
+            key: payload[key]
+            for key in (
+                "repository_id",
+                "source_name",
+                "relationship_type",
+                "target_name",
+                "source_file",
+                "source_line",
+                "evidence",
+            )
+        }
+        relationship_id = hashlib.sha256(
+            json.dumps(
+                identity,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        payload["relationship_id"] = relationship_id
+
+        previous = payloads_by_id.get(relationship_id)
+        if previous is None or status_priority.get(
+            payload["resolution_status"], 99
+        ) < status_priority.get(previous["resolution_status"], 99):
+            payloads_by_id[relationship_id] = payload
+
+    return [
+        payloads_by_id[relationship_id]
+        for relationship_id in sorted(payloads_by_id)
+    ]
 
 
 def _manifest_entry(
@@ -506,6 +721,8 @@ def process_repository(
     manifest_path = output_directory / "file_manifest.json"
     chunks_path = output_directory / "chunks.jsonl"
     report_path = output_directory / "report.json"
+    entities_path = output_directory / "entities.jsonl"
+    relationships_path = output_directory / "relationships.jsonl"
 
     try:
         previous_manifest = _load_manifest(manifest_path)
@@ -540,11 +757,34 @@ def process_repository(
         and previous_manifest.get("repository_path")
         == str(repository_path)
         and previous_options == current_options
+        and entities_path.is_file()
+        and relationships_path.is_file()
     )
 
     previous_chunks_by_file: dict[str, list[RepositoryChunk]] = defaultdict(list)
     for chunk in previous_chunks:
         previous_chunks_by_file[chunk.file_path].append(chunk)
+
+    previous_entities_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    previous_relationships_by_file: dict[
+        str, list[dict[str, Any]]
+    ] = defaultdict(list)
+    if may_reuse:
+        for entity in _load_jsonl_records(entities_path):
+            file_path = entity.get("file_path")
+            if not isinstance(file_path, str):
+                raise TypeError(
+                    f"Persisted entity is missing file_path: {entities_path}"
+                )
+            previous_entities_by_file[file_path].append(entity)
+        for relationship in _load_jsonl_records(relationships_path):
+            file_path = relationship.get("source_file")
+            if not isinstance(file_path, str):
+                raise TypeError(
+                    "Persisted relationship is missing source_file: "
+                    f"{relationships_path}"
+                )
+            previous_relationships_by_file[file_path].append(relationship)
 
     if not full_rebuild:
         for path, entry in previous_files.items():
@@ -571,6 +811,8 @@ def process_repository(
     reused_chunks: list[RepositoryChunk] = []
     generated_code_chunks = []
     generated_document_chunks = []
+    entities_by_file: dict[str, list[dict[str, Any]]] = {}
+    relationships_by_file: dict[str, list[dict[str, Any]]] = {}
     errors: list[dict[str, str]] = []
     detected_languages: set[str] = set()
     syntax_error_paths: list[str] = []
@@ -691,6 +933,13 @@ def process_repository(
             manifest_files[relative_path] = previous_entry
             reused_chunks.extend(
                 previous_chunks_by_file.get(relative_path, ())
+            )
+            entities_by_file[relative_path] = previous_entities_by_file.get(
+                relative_path,
+                [],
+            )
+            relationships_by_file[relative_path] = (
+                previous_relationships_by_file.get(relative_path, [])
             )
             unchanged_files += 1
             if previous_entry.get("detected_language"):
@@ -864,7 +1113,7 @@ def process_repository(
             parsed = parse_source(
                 source=content,
                 language=detected_language,
-                file_path=file_info.absolute_path,
+                file_path=Path(relative_path),
             )
             extraction = extract_entities(parsed)
             code_chunks = chunk_code_file(
@@ -877,6 +1126,28 @@ def process_repository(
                 overlap_tokens=selected_options.overlap_tokens,
             )
             generated_code_chunks.extend(code_chunks)
+            entities_by_file[relative_path] = _entity_payloads(
+                extraction.entities,
+                repository_id=selected_id,
+                relative_path=relative_path,
+                source_hash=content_hash,
+                profile_name=extraction.profile_name,
+                generic_fallback_used=(
+                    extraction.generic_fallback_used
+                ),
+            )
+            relationships_by_file[relative_path] = (
+                _relationship_payloads(
+                    extraction.relationships,
+                    entities_by_file[relative_path],
+                    extraction.imports,
+                    repository_id=selected_id,
+                    relative_path=relative_path,
+                    language=normalize_language(detected_language),
+                    source_hash=content_hash,
+                    profile_name=extraction.profile_name,
+                )
+            )
             extraction_summary = {
                 "profile_used": extraction.profile_name,
                 "generic_fallback_used": (
@@ -963,6 +1234,47 @@ def process_repository(
     if len(chunk_ids) != len(set(chunk_ids)):
         raise ValueError(
             "Duplicate chunk IDs found in the complete repository collection."
+        )
+
+    entity_records = sorted(
+        (
+            entity
+            for records in entities_by_file.values()
+            for entity in records
+        ),
+        key=lambda entity: (
+            entity["file_path"].casefold(),
+            entity["start_line"],
+            entity["entity_type"],
+            entity["qualified_name"],
+            entity["entity_id"],
+        ),
+    )
+    entity_ids = [entity["entity_id"] for entity in entity_records]
+    if len(entity_ids) != len(set(entity_ids)):
+        raise ValueError("Duplicate entity IDs found in repository output.")
+    relationship_records = sorted(
+        (
+            relationship
+            for records in relationships_by_file.values()
+            for relationship in records
+        ),
+        key=lambda relationship: (
+            relationship["source_file"].casefold(),
+            relationship["source_line"],
+            relationship["relationship_type"],
+            relationship["source_name"],
+            relationship["target_name"],
+            relationship["relationship_id"],
+        ),
+    )
+    relationship_ids = [
+        relationship["relationship_id"]
+        for relationship in relationship_records
+    ]
+    if len(relationship_ids) != len(set(relationship_ids)):
+        raise ValueError(
+            "Duplicate relationship IDs found in repository output."
         )
 
     deleted_paths = sorted(
@@ -1071,6 +1383,8 @@ def process_repository(
             "documentation_chunks"
         ],
         "total_chunks": chunk_statistics["total_chunks"],
+        "entity_count": len(entity_records),
+        "relationship_count": len(relationship_records),
         "unique_files": chunk_statistics["unique_files"],
         "estimated_tokens": chunk_statistics[
             "total_estimated_tokens"
@@ -1092,6 +1406,14 @@ def process_repository(
     }
 
     chunks_jsonl = _to_jsonl(chunks)
+    _atomic_write_text(
+        entities_path,
+        _to_jsonl_records(entity_records),
+    )
+    _atomic_write_text(
+        relationships_path,
+        _to_jsonl_records(relationship_records),
+    )
     _atomic_write_text(chunks_path, chunks_jsonl)
     _write_json(manifest_path, manifest)
     _write_json(report_path, report)

@@ -7,6 +7,7 @@
     "rst",
     "text"
   ],
+  "entity_count": 1863,
   "error_details": [],
   "estimated_tokens": 396175,
   "excluded_directories": 4,
@@ -272,7 +273,7 @@
     "examples/javascript/js_example/templates/xhr.html",
     "tests/templates/context_template.html"
   ],
-  "full_rebuild": true,
+  "full_rebuild": false,
   "language_capabilities": {
     "bash": {
       "call_extraction_supported": true,
@@ -525,7 +526,8 @@
   "oversized_files": 0,
   "processed_code_files": 124,
   "processed_documentation_files": 95,
-  "processing_duration_seconds": 4.102096,
+  "processing_duration_seconds": 24.65612,
+  "relationship_count": 8224,
   "repository_id": "pallets__flask-a91ba02537",
   "repository_path": "C:\\Users\\MUHAMM\\Desktop\\universal-github-graphrag\\data\\repositories\\pallets__flask-a91ba02537",
   "schema_version": 1,

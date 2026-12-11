@@ -150,16 +150,48 @@ def test_routes_code_and_documentation_and_writes_artifacts(
     chunks_path = result.output_directory / "chunks.jsonl"
     manifest_path = result.output_directory / "file_manifest.json"
     report_path = result.output_directory / "report.json"
+    entities_path = result.output_directory / "entities.jsonl"
+    relationships_path = result.output_directory / "relationships.jsonl"
     assert chunks_path.is_file()
     assert manifest_path.is_file()
     assert report_path.is_file()
+    assert entities_path.is_file()
+    assert relationships_path.is_file()
 
     serialized_chunks = [
         json.loads(line)
         for line in chunks_path.read_text(encoding="utf-8").splitlines()
     ]
+    serialized_entities = [
+        json.loads(line)
+        for line in entities_path.read_text(encoding="utf-8").splitlines()
+    ]
+    serialized_relationships = [
+        json.loads(line)
+        for line in relationships_path.read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
     assert len(serialized_chunks) == len(result.chunks)
     assert all("chunk_id" in chunk for chunk in serialized_chunks)
+    assert len(serialized_entities) == 1
+    assert serialized_entities[0]["file_path"] == "app.py"
+    assert serialized_entities[0]["source_hash"] == result.manifest[
+        "files"
+    ]["app.py"]["sha256"]
+    assert serialized_entities[0]["source_code"].replace(
+        "\r\n",
+        "\n",
+    ) == (
+        "def answer():\n    return 42"
+    )
+    assert len(serialized_relationships) == 1
+    assert serialized_relationships[0]["relationship_type"] == "DEFINES"
+    assert serialized_relationships[0]["target_entity_id"] == (
+        serialized_entities[0]["entity_id"]
+    )
+    assert result.report["entity_count"] == 1
+    assert result.report["relationship_count"] == 1
     assert json.loads(manifest_path.read_text(encoding="utf-8"))["files"][
         "README.md"
     ]["document_format"] == "markdown"

@@ -1354,7 +1354,7 @@ def extract_entities(parsed) -> ExtractionResult:
     source = parsed.source_bytes
 
     file_path = (
-        str(parsed.file_path)
+        parsed.file_path.as_posix()
         if parsed.file_path
         else "<memory>"
     )

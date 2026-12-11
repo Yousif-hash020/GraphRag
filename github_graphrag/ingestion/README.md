@@ -13,11 +13,13 @@ By default, artifacts are written outside the clone under
 `data/processed/<repository_id>/`:
 
 - `chunks.jsonl` contains the complete unified chunk collection.
+- `entities.jsonl` contains each extracted entity and its source metadata.
+- `relationships.jsonl` contains extracted relationships and their evidence.
 - `file_manifest.json` records per-file hashes, classifications, processing
   status, and chunk counts.
 - `report.json` contains processing statistics, errors, and stale chunk IDs.
 
-Each artifact is replaced atomically. The three-file update is not a
+Each artifact is replaced atomically. The five-file update is not a
 transaction, so an interrupted run may leave artifacts from different runs;
 the processor detects manifest/chunk count mismatches and asks for a full
 rebuild instead of silently reusing incomplete data.
