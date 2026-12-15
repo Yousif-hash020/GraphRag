@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from github_graphrag.config import get_settings
 from github_graphrag.embeddings.pipeline import EmbeddingPipeline
 from github_graphrag.embeddings.storage import EmbeddingStore
 
@@ -26,6 +27,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=_positive_integer,
         help="Process at most this many valid, unique chunks.",
+    )
+    parser.add_argument(
+        "--max-api-calls",
+        type=_positive_integer,
+        help="Stop after issuing at most this many API requests.",
     )
     parser.add_argument(
         "--dry-run",
@@ -63,22 +69,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--resume and --force-rebuild cannot be combined.")
     if args.stats:
         result = _read_stats(Path(args.repository))
+        exit_code = 0
     elif args.validate_stored:
         with EmbeddingStore(
             Path(args.repository) / "embeddings.sqlite3",
             read_only=True,
         ) as store:
             result = store.validate_all()
+        exit_code = 0
     else:
         result = EmbeddingPipeline().run(
             args.repository,
             limit=args.limit,
+            max_api_calls=args.max_api_calls,
             force_rebuild=args.force_rebuild,
             dry_run=args.dry_run,
             resume=args.resume,
         )
+        exit_code = 0
+        if result.get("run_status") == "quota_exhausted":
+            print(
+                "\n".join(
+                    (
+                        "GEMINI DAILY QUOTA EXHAUSTED",
+                        "Embedding pipeline paused safely.",
+                        f"Valid embeddings: {result.get('stored_embeddings', 0)}",
+                        f"Failed chunks: {result.get('failed_embeddings', 0)}",
+                        f"Pending chunks: {result.get('pending_embeddings', 0)}",
+                        "No existing embeddings were deleted.",
+                        "Resume after quota becomes available.",
+                    )
+                ),
+                file=sys.stderr,
+            )
+            if get_settings().gemini_embedding_quota_pause_exit_nonzero:
+                exit_code = 75
     print(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True))
-    return 0
+    return exit_code
 
 
 def _read_stats(repository: Path) -> dict[str, object]:

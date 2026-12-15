@@ -18,6 +18,7 @@ from typing import Any, Protocol
 from github_graphrag.chunking.ast_chunker import estimate_tokens
 from github_graphrag.config import Settings, get_settings
 from github_graphrag.embeddings.client import (
+    EmbeddingQuotaPausedError,
     EmbeddingRequestError,
     EmbeddingResult,
     EmbeddingValidationError,
@@ -114,6 +115,18 @@ class EmbeddingPipeline:
             raise ValueError(
                 "GEMINI_EMBEDDING_MIN_REQUEST_INTERVAL must not be negative."
             )
+        if self.settings.gemini_embedding_retry_backoff_base_seconds <= 0:
+            raise ValueError(
+                "GEMINI_EMBEDDING_RETRY_BACKOFF_BASE_SECONDS must be positive."
+            )
+        if (
+            self.settings.gemini_embedding_retry_backoff_max_seconds
+            < self.settings.gemini_embedding_retry_backoff_base_seconds
+        ):
+            raise ValueError(
+                "GEMINI_EMBEDDING_RETRY_BACKOFF_MAX_SECONDS must be at least "
+                "the base backoff."
+            )
         if isinstance(client, GeminiEmbeddingClient):
             self.rate_limit_coordinator = client.rate_limit_coordinator
             self.rate_limit_coordinator.min_request_interval = max(
@@ -132,6 +145,12 @@ class EmbeddingPipeline:
                 dimension=self.settings.gemini_embedding_dimension,
                 max_retries=self.settings.gemini_embedding_max_retries,
                 rate_limit_coordinator=self.rate_limit_coordinator,
+                retry_backoff_base_seconds=(
+                    self.settings.gemini_embedding_retry_backoff_base_seconds
+                ),
+                retry_backoff_max_seconds=(
+                    self.settings.gemini_embedding_retry_backoff_max_seconds
+                ),
             )
         )
         self.model_name = self.settings.gemini_embedding_model
@@ -147,12 +166,15 @@ class EmbeddingPipeline:
         self,
         processed_directory: str | Path,
         limit: int | None = None,
+        max_api_calls: int | None = None,
         force_rebuild: bool = False,
         dry_run: bool = False,
         resume: bool = False,
     ) -> dict[str, Any]:
         if limit is not None and limit <= 0:
             raise ValueError("limit must be a positive integer.")
+        if max_api_calls is not None and max_api_calls <= 0:
+            raise ValueError("max_api_calls must be a positive integer.")
         if force_rebuild and resume:
             raise ValueError("force_rebuild and resume cannot be used together.")
 
@@ -272,6 +294,7 @@ class EmbeddingPipeline:
                 prior_duration=prior_duration,
                 resumed=resumed,
                 limit=limit,
+                max_api_calls=max_api_calls,
                 force_rebuild=force_rebuild,
             )
         finally:
@@ -417,9 +440,11 @@ class EmbeddingPipeline:
         prior_duration: float,
         resumed: bool,
         limit: int | None,
+        max_api_calls: int | None,
         force_rebuild: bool,
     ) -> dict[str, Any]:
         api_requests = 0
+        submitted_api_calls = 0
         retry_count = 0
         corrupt_existing_records = 0
         checkpoint_line = 0
@@ -435,14 +460,50 @@ class EmbeddingPipeline:
             self.client,
             GeminiEmbeddingClient,
         )
+        quota_paused = False
+
+        def mark_existing_as_skipped(record: ChunkRecord) -> bool:
+            vector, _ = store.get_embedding(
+                self.embedding_space_id,
+                record.chunk_id,
+                record.content_hash,
+                self.model_name,
+                self.dimension,
+            )
+            if vector is None or force_rebuild:
+                return False
+            store.mark_seen(
+                self.embedding_space_id,
+                record.chunk_id,
+                run_id,
+                str(record.data["file_path"]),
+                _string_value(record.data, "language"),
+                str(record.data["source_type"]),
+                _string_value(record.data, "qualified_name")
+                or _string_value(record.data, "entity_name"),
+                record.estimated_tokens,
+            )
+            if store.clear_failure(
+                self.embedding_space_id,
+                source_hash,
+                record.line_number,
+            ):
+                _write_failures(
+                    failures_path,
+                    store.iter_failures(self.embedding_space_id, source_hash),
+                )
+            return True
 
         def persist_result(
             future: Future[EmbeddingResult],
             record: ChunkRecord,
         ) -> None:
-            nonlocal api_requests, retry_count
+            nonlocal api_requests, retry_count, quota_paused
             try:
                 result = future.result()
+            except EmbeddingQuotaPausedError:
+                quota_paused = True
+                return
             except (EmbeddingRequestError, EmbeddingValidationError) as exc:
                 requests = getattr(exc, "request_count", 0)
                 retries = getattr(exc, "retry_count", 0)
@@ -477,6 +538,7 @@ class EmbeddingPipeline:
                         requests,
                     ),
                     failure_timestamp=failure_timestamp,
+                    quota_scope=getattr(exc, "quota_scope", None),
                     run_id=run_id,
                 )
                 _write_failures(
@@ -490,6 +552,9 @@ class EmbeddingPipeline:
                     type(exc).__name__,
                     getattr(exc, "status_code", None),
                     getattr(exc, "attempt_number", requests),
+                )
+                quota_paused = quota_paused or bool(
+                    getattr(exc, "daily_quota_exhausted", False)
                 )
                 return
             api_requests += result.request_count
@@ -587,9 +652,13 @@ class EmbeddingPipeline:
             ) as executor:
                 try:
                     exhausted = False
-                    while pending or not exhausted:
-                        while not exhausted and len(pending) < (
-                            self.settings.gemini_embedding_max_concurrency
+                    while pending or (not exhausted and not quota_paused):
+                        while (
+                            not exhausted
+                            and not quota_paused
+                            and not self.rate_limit_coordinator.quota_exhausted
+                            and len(pending)
+                            < self.settings.gemini_embedding_max_concurrency
                         ):
                             try:
                                 record = next(task_iterator)
@@ -599,39 +668,20 @@ class EmbeddingPipeline:
                             if estimate_tokens(record.formatted_text) > MAX_INPUT_TOKENS:
                                 continue
 
-                            vector, corrupt_reason = store.get_embedding(
+                            if mark_existing_as_skipped(record):
+                                checkpoint(record.line_number)
+                                continue
+                            if max_api_calls is not None and submitted_api_calls >= max_api_calls:
+                                exhausted = True
+                                break
+                            submitted_api_calls += 1
+                            _, corrupt_reason = store.get_embedding(
                                 self.embedding_space_id,
                                 record.chunk_id,
                                 record.content_hash,
                                 self.model_name,
                                 self.dimension,
                             )
-                            if vector is not None and not force_rebuild:
-                                store.mark_seen(
-                                    self.embedding_space_id,
-                                    record.chunk_id,
-                                    run_id,
-                                    str(record.data["file_path"]),
-                                    _string_value(record.data, "language"),
-                                    str(record.data["source_type"]),
-                                    _string_value(record.data, "qualified_name")
-                                    or _string_value(record.data, "entity_name"),
-                                    record.estimated_tokens,
-                                )
-                                if store.clear_failure(
-                                    self.embedding_space_id,
-                                    source_hash,
-                                    record.line_number,
-                                ):
-                                    _write_failures(
-                                        failures_path,
-                                        store.iter_failures(
-                                            self.embedding_space_id,
-                                            source_hash,
-                                        ),
-                                    )
-                                checkpoint(record.line_number)
-                                continue
                             if corrupt_reason:
                                 corrupt_existing_records += 1
                                 store.mark_stale(
@@ -662,12 +712,22 @@ class EmbeddingPipeline:
                                 )
                             pending[future] = record
 
+                        if self.rate_limit_coordinator.quota_exhausted:
+                            quota_paused = True
+                            exhausted = True
+
                         if pending:
                             done, _ = wait(pending, return_when=FIRST_COMPLETED)
                             for future in done:
                                 record = pending.pop(future)
                                 persist_result(future, record)
                                 checkpoint(record.line_number)
+                                quota_paused = (
+                                    quota_paused
+                                    or self.rate_limit_coordinator.quota_exhausted
+                                )
+                                if quota_paused:
+                                    exhausted = True
                 except KeyboardInterrupt:
                     cancel = getattr(
                         self.client,
@@ -685,6 +745,13 @@ class EmbeddingPipeline:
                     "chunks.jsonl changed while embeddings were being generated."
                 )
 
+            if quota_paused:
+                for record in task_iterator:
+                    if estimate_tokens(record.formatted_text) > MAX_INPUT_TOKENS:
+                        continue
+                    mark_existing_as_skipped(record)
+                    checkpoint(record.line_number)
+
             counts = store.run_item_counts(
                 run_id,
                 self.embedding_space_id,
@@ -700,13 +767,15 @@ class EmbeddingPipeline:
             )
             limited = limit is not None and pending_count > 0
             stale_marked = 0
-            if not limited and failed == 0:
+            if not limited and failed == 0 and not quota_paused:
                 stale_marked += store.mark_stale_embeddings(
                     self.embedding_space_id,
                     run_id,
                 )
 
-            if failed and pending_count:
+            if quota_paused:
+                run_status = "quota_exhausted"
+            elif failed and pending_count:
                 run_status = "partial_with_errors"
             elif failed:
                 run_status = "completed_with_errors"
@@ -1041,6 +1110,7 @@ def _build_run_manifest(
         "query_format_version": QUERY_FORMAT_VERSION,
         **scan.manifest(),
         "completed_embeddings": counts["completed"],
+        "newly_generated_embeddings": counts["completed"],
         "skipped_embeddings": counts["skipped"],
         "stored_embeddings": stored_current,
         "valid_embeddings": stored_current,

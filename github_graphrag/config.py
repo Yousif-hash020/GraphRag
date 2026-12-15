@@ -1,7 +1,9 @@
 
+from __future__ import annotations
+
 from functools import lru_cache
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,6 +30,15 @@ class Settings(BaseSettings):
     gemini_embedding_max_retries: int = Field(default=3, ge=0, le=20)
     gemini_embedding_request_timeout: float = Field(default=60.0, gt=0)
     gemini_embedding_min_request_interval: float = Field(default=0.0, ge=0)
+    gemini_embedding_retry_backoff_base_seconds: float = Field(
+        default=1.0,
+        gt=0,
+    )
+    gemini_embedding_retry_backoff_max_seconds: float = Field(
+        default=60.0,
+        gt=0,
+    )
+    gemini_embedding_quota_pause_exit_nonzero: bool = False
     gemini_embedding_query_task: str = "search result"
 
     model_config = SettingsConfigDict(
@@ -36,6 +47,17 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def validate_embedding_retry_backoff(self) -> Settings:
+        if (
+            self.gemini_embedding_retry_backoff_max_seconds
+            < self.gemini_embedding_retry_backoff_base_seconds
+        ):
+            raise ValueError(
+                "Maximum embedding retry backoff must not be less than the base."
+            )
+        return self
 
     @property
     def embedding_dimension(self) -> int:

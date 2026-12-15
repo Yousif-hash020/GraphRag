@@ -37,6 +37,10 @@ _UNIT_NORM_TOLERANCE = 0.02
 _PROVIDER_MESSAGE_LIMIT = 512
 
 
+class EmbeddingQuotaPausedError(RuntimeError):
+    """Raised for work that was not sent after daily quota exhaustion."""
+
+
 class EmbeddingValidationError(ValueError):
     def __init__(self, message: str, request_count: int = 0) -> None:
         super().__init__(message)
@@ -58,6 +62,8 @@ class EmbeddingRequestError(RuntimeError):
         attempt_number: int | None = None,
         chunk_id: str | None = None,
         failure_timestamp: str | None = None,
+        quota_scope: str | None = None,
+        daily_quota_exhausted: bool = False,
     ) -> None:
         super().__init__(message)
         self.request_count = request_count
@@ -70,6 +76,8 @@ class EmbeddingRequestError(RuntimeError):
         self.attempt_number = attempt_number or request_count
         self.chunk_id = chunk_id
         self.failure_timestamp = failure_timestamp or _utc_now()
+        self.quota_scope = quota_scope
+        self.daily_quota_exhausted = daily_quota_exhausted
 
 
 class EmbeddingCancelledError(RuntimeError):
@@ -92,6 +100,7 @@ class RateLimitCoordinator:
         self._wait = wait
         self._condition = Condition()
         self._cancelled = Event()
+        self._quota_exhausted = False
         self._next_request_at = 0.0
         self._cooldown_until = 0.0
 
@@ -99,6 +108,7 @@ class RateLimitCoordinator:
         with self._condition:
             while True:
                 self._raise_if_cancelled()
+                self._raise_if_quota_exhausted()
                 now = self._clock()
                 ready_at = max(self._next_request_at, self._cooldown_until)
                 if now >= ready_at:
@@ -120,17 +130,37 @@ class RateLimitCoordinator:
             )
             self._condition.notify_all()
 
+    @property
+    def quota_exhausted(self) -> bool:
+        with self._condition:
+            return self._quota_exhausted
+
+    def pause_for_quota_exhaustion(self) -> None:
+        with self._condition:
+            self._quota_exhausted = True
+            self._condition.notify_all()
+
     def wait_for_retry(
         self,
         seconds: float,
         sleeper: Callable[[float], None] | None = None,
     ) -> None:
         self._raise_if_cancelled()
+        self._raise_if_quota_exhausted()
         if sleeper is not None:
             sleeper(seconds)
             self._raise_if_cancelled()
-        elif self._cancelled.wait(seconds):
-            raise EmbeddingCancelledError("Embedding retry wait was cancelled.")
+            self._raise_if_quota_exhausted()
+        else:
+            deadline = self._clock() + seconds
+            with self._condition:
+                while True:
+                    self._raise_if_cancelled()
+                    self._raise_if_quota_exhausted()
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        return
+                    self._condition.wait(timeout=min(remaining, TIMEOUT_MAX))
 
     def cancel(self) -> None:
         self._cancelled.set()
@@ -140,12 +170,19 @@ class RateLimitCoordinator:
     def reset(self) -> None:
         with self._condition:
             self._cancelled.clear()
+            self._quota_exhausted = False
             self._next_request_at = 0.0
             self._cooldown_until = 0.0
 
     def _raise_if_cancelled(self) -> None:
         if self._cancelled.is_set():
             raise EmbeddingCancelledError("Embedding request was cancelled.")
+
+    def _raise_if_quota_exhausted(self) -> None:
+        if self._quota_exhausted:
+            raise EmbeddingQuotaPausedError(
+                "Embedding request was not sent because daily quota is exhausted."
+            )
 
 
 @dataclass(frozen=True)
@@ -207,6 +244,8 @@ class GeminiEmbeddingClient:
         sleep: Callable[[float], None] | None = None,
         random_value: Callable[[float, float], float] = random.uniform,
         rate_limit_coordinator: RateLimitCoordinator | None = None,
+        retry_backoff_base_seconds: float = 1.0,
+        retry_backoff_max_seconds: float = 60.0,
     ) -> None:
         if not model_name.strip():
             raise ValueError("Embedding model name must not be empty.")
@@ -214,6 +253,10 @@ class GeminiEmbeddingClient:
             raise ValueError("Embedding dimension must be positive.")
         if max_retries < 0:
             raise ValueError("Maximum retries must not be negative.")
+        if retry_backoff_base_seconds <= 0 or retry_backoff_max_seconds <= 0:
+            raise ValueError("Retry backoff values must be positive.")
+        if retry_backoff_max_seconds < retry_backoff_base_seconds:
+            raise ValueError("Maximum retry backoff must not be less than the base.")
         self.model_name = model_name
         self.dimension = dimension
         self.max_retries = max_retries
@@ -222,6 +265,8 @@ class GeminiEmbeddingClient:
         self._sleep = sleep
         self._random_value = random_value
         self.rate_limit_coordinator = rate_limit_coordinator or RateLimitCoordinator()
+        self.retry_backoff_base_seconds = retry_backoff_base_seconds
+        self.retry_backoff_max_seconds = retry_backoff_max_seconds
 
     def embed_document(
         self,
@@ -316,13 +361,21 @@ class GeminiEmbeddingClient:
                 return response, attempt_number, retry_count
             except errors.APIError as exc:
                 status = _status_code(exc)
-                retryable = status in _TRANSIENT_HTTP_STATUS
+                quota_scope = _daily_quota_scope(exc)
+                daily_quota_exhausted = quota_scope is not None
+                if daily_quota_exhausted:
+                    self.rate_limit_coordinator.pause_for_quota_exhaustion()
+                retryable = not daily_quota_exhausted and (
+                    status in _TRANSIENT_HTTP_STATUS
+                )
                 retry_after = _retry_after_seconds(exc)
                 delay = (
                     _retry_delay(
                         attempt_number - 1,
                         exc,
                         self._random_value,
+                        self.retry_backoff_base_seconds,
+                        self.retry_backoff_max_seconds,
                     )
                     if status == 429
                     else None
@@ -344,6 +397,8 @@ class GeminiEmbeddingClient:
                         retry_after_seconds=retry_after,
                         attempt_number=attempt_number,
                         chunk_id=chunk_id,
+                        quota_scope=quota_scope,
+                        daily_quota_exhausted=daily_quota_exhausted,
                     ) from None
                 retry_count += 1
                 if status == 429:
@@ -354,6 +409,8 @@ class GeminiEmbeddingClient:
                             attempt_number - 1,
                             exc,
                             self._random_value,
+                            self.retry_backoff_base_seconds,
+                            self.retry_backoff_max_seconds,
                         ),
                         self._sleep,
                     )
@@ -376,7 +433,13 @@ class GeminiEmbeddingClient:
                     ) from None
                 retry_count += 1
                 self.rate_limit_coordinator.wait_for_retry(
-                    _retry_delay(attempt_number - 1, None, self._random_value),
+                    _retry_delay(
+                        attempt_number - 1,
+                        None,
+                        self._random_value,
+                        self.retry_backoff_base_seconds,
+                        self.retry_backoff_max_seconds,
+                    ),
                     self._sleep,
                 )
             except Exception as exc:  # noqa: BLE001 -- sanitize unknown SDK errors
@@ -492,8 +555,51 @@ def _retry_delay(
     attempt: int,
     error: errors.APIError | None,
     random_value: Callable[[float, float], float],
+    base_seconds: float = 1.0,
+    max_seconds: float = 60.0,
 ) -> float:
-    backoff = min(60.0, 2.0**attempt)
+    backoff = min(max_seconds, base_seconds * 2.0**attempt)
     jitter = random_value(0.0, min(1.0, backoff * 0.1))
     retry_after = _retry_after_seconds(error)
-    return max(backoff + jitter, retry_after or 0.0)
+    return max(min(max_seconds, backoff + jitter), retry_after or 0.0)
+
+
+def _daily_quota_scope(error: errors.APIError) -> str | None:
+    details = getattr(error, "details", None)
+    message = getattr(error, "message", None)
+    structured = " ".join(
+        [*_flatten_error_details(details), message if isinstance(message, str) else ""]
+    ).casefold()
+    daily_indicator = re.search(
+        r"(?:daily|per[\s_-]*day|day[\s_-]*quota)",
+        structured,
+    )
+    quota_indicator = "quota" in structured or "resource_exhausted" in structured
+    exhaustion_indicator = any(
+        marker in structured
+        for marker in ("exhaust", "exceed", "per_day", "per day", "daily")
+    )
+    if not daily_indicator or not quota_indicator or not exhaustion_indicator:
+        return None
+    if "token" in structured:
+        return "daily_token_quota"
+    if "request" in structured:
+        return "daily_request_quota"
+    return "daily_quota"
+
+
+def _flatten_error_details(value: object) -> list[str]:
+    if isinstance(value, dict):
+        flattened: list[str] = []
+        for key, item in value.items():
+            flattened.append(str(key))
+            flattened.extend(_flatten_error_details(item))
+        return flattened
+    if isinstance(value, (list, tuple)):
+        flattened = []
+        for item in value:
+            flattened.extend(_flatten_error_details(item))
+        return flattened
+    if isinstance(value, (str, int, float)):
+        return [str(value)]
+    return []

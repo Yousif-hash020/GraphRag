@@ -153,6 +153,7 @@ class EmbeddingStore:
                 retry_after_seconds REAL,
                 attempt_number INTEGER,
                 failure_timestamp TEXT,
+                quota_scope TEXT,
                 run_id TEXT,
                 PRIMARY KEY (
                     embedding_space_id,
@@ -179,6 +180,7 @@ class EmbeddingStore:
                 retry_after_seconds REAL,
                 attempt_number INTEGER,
                 failure_timestamp TEXT NOT NULL,
+                quota_scope TEXT,
                 PRIMARY KEY (
                     embedding_space_id,
                     source_chunk_manifest_hash,
@@ -230,8 +232,10 @@ class EmbeddingStore:
                 "retry_after_seconds": "REAL",
                 "attempt_number": "INTEGER",
                 "failure_timestamp": "TEXT",
+                "quota_scope": "TEXT",
                 "run_id": "TEXT",
             },
+            "embedding_failure_history": {"quota_scope": "TEXT"},
         }
         for table, columns in additions.items():
             existing = {
@@ -250,13 +254,15 @@ class EmbeddingStore:
                 embedding_space_id, source_chunk_manifest_hash, line_number,
                 run_id, chunk_id, reason, request_count, retry_count,
                 status_code, sdk_exception_type, provider_message, retryable,
-                retry_after_seconds, attempt_number, failure_timestamp
+                retry_after_seconds, attempt_number, failure_timestamp,
+                quota_scope
             )
             SELECT embedding_space_id, source_chunk_manifest_hash, line_number,
                    COALESCE(run_id, ''), chunk_id, reason, request_count,
                    retry_count, status_code, sdk_exception_type,
                    provider_message, retryable, retry_after_seconds,
-                   attempt_number, COALESCE(failure_timestamp, updated_at)
+                   attempt_number, COALESCE(failure_timestamp, updated_at),
+                   quota_scope
             FROM embedding_failures
             """
         )
@@ -328,7 +334,8 @@ class EmbeddingStore:
                   AND source_chunk_manifest_hash = ?
                   AND status IN (
                       'running', 'interrupted', 'partial',
-                      'completed_with_errors', 'partial_with_errors'
+                      'completed_with_errors', 'partial_with_errors',
+                      'quota_exhausted'
                   )
                 ORDER BY updated_at DESC LIMIT 1
                 """,
@@ -618,6 +625,7 @@ class EmbeddingStore:
         retry_after_seconds: float | None = None,
         attempt_number: int | None = None,
         failure_timestamp: str | None = None,
+        quota_scope: str | None = None,
         run_id: str | None = None,
     ) -> None:
         self._ensure_writable()
@@ -628,8 +636,9 @@ class EmbeddingStore:
                 embedding_space_id, source_chunk_manifest_hash, line_number,
                 chunk_id, reason, request_count, retry_count, updated_at,
                 status_code, sdk_exception_type, provider_message, retryable,
-                retry_after_seconds, attempt_number, failure_timestamp, run_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                retry_after_seconds, attempt_number, failure_timestamp,
+                quota_scope, run_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(
                 embedding_space_id, source_chunk_manifest_hash, line_number
             ) DO UPDATE SET
@@ -645,6 +654,7 @@ class EmbeddingStore:
                 retry_after_seconds = excluded.retry_after_seconds,
                 attempt_number = excluded.attempt_number,
                 failure_timestamp = excluded.failure_timestamp,
+                quota_scope = excluded.quota_scope,
                 run_id = excluded.run_id
             """,
             (
@@ -663,6 +673,7 @@ class EmbeddingStore:
                 retry_after_seconds,
                 attempt_number,
                 timestamp,
+                quota_scope,
                 run_id,
             ),
         )
@@ -674,8 +685,8 @@ class EmbeddingStore:
                     line_number, run_id, chunk_id, reason, request_count,
                     retry_count, status_code, sdk_exception_type,
                     provider_message, retryable, retry_after_seconds,
-                    attempt_number, failure_timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    attempt_number, failure_timestamp, quota_scope
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     embedding_space_id,
@@ -693,6 +704,7 @@ class EmbeddingStore:
                     retry_after_seconds,
                     attempt_number,
                     timestamp,
+                    quota_scope,
                 ),
             )
         self.connection.commit()
@@ -739,7 +751,8 @@ class EmbeddingStore:
             """
             SELECT line_number, chunk_id, reason, request_count, retry_count,
                    status_code, sdk_exception_type, provider_message, retryable,
-                   retry_after_seconds, attempt_number, failure_timestamp, run_id
+                   retry_after_seconds, attempt_number, failure_timestamp,
+                   quota_scope, run_id
             FROM embedding_failures
             WHERE embedding_space_id = ? AND source_chunk_manifest_hash = ?
             ORDER BY line_number
@@ -823,12 +836,22 @@ class EmbeddingStore:
         embedding_space_id: str,
         run_id: str,
     ) -> dict[str, int]:
+        columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(embeddings)")
+        }
+        outcome_filter = (
+            "AND (last_outcome = 'completed' OR last_outcome IS NULL)"
+            if "last_outcome" in columns
+            else ""
+        )
         row = self.connection.execute(
-            """
+            f"""
             SELECT COALESCE(SUM(actual_tokens), 0) AS total,
                    COUNT(actual_tokens) AS available_count
             FROM embeddings
             WHERE embedding_space_id = ? AND last_seen_run_id = ?
+              {outcome_filter}
             """,
             (embedding_space_id, run_id),
         ).fetchone()
@@ -858,6 +881,15 @@ class EmbeddingStore:
             run_id = ""
 
         validation = self.validate_all()
+        embedding_columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(embeddings)")
+        }
+        outcome_filter = (
+            "AND (last_outcome = 'completed' OR last_outcome IS NULL)"
+            if "last_outcome" in embedding_columns
+            else ""
+        )
         if space_id is not None:
             space = self.connection.execute(
                 """
@@ -903,33 +935,24 @@ class EmbeddingStore:
         completed = int(run["completed_embeddings"]) if run else 0
         skipped = int(run["skipped_embeddings"]) if run else 0
         failures = self.failure_count(space_id, source_hash) if space_id else 0
-        if run is not None:
-            columns = {
-                row["name"]
-                for row in self.connection.execute("PRAGMA table_info(embeddings)")
+        if run is not None and "last_outcome" in embedding_columns:
+            outcome_rows = self.connection.execute(
+                """
+                SELECT last_outcome, COUNT(*) AS count
+                FROM embeddings
+                WHERE embedding_space_id = ? AND last_seen_run_id = ?
+                GROUP BY last_outcome
+                """,
+                (space_id, run_id),
+            ).fetchall()
+            outcomes = {
+                str(row["last_outcome"]): int(row["count"]) for row in outcome_rows
             }
-            if "last_outcome" in columns:
-                outcome_rows = self.connection.execute(
-                    """
-                    SELECT last_outcome, COUNT(*) AS count
-                    FROM embeddings
-                    WHERE embedding_space_id = ? AND last_seen_run_id = ?
-                    GROUP BY last_outcome
-                    """,
-                    (space_id, run_id),
-                ).fetchall()
-                outcomes = {
-                    str(row["last_outcome"]): int(row["count"])
-                    for row in outcome_rows
-                }
-                outcome_completed = outcomes.get("completed", 0)
-                outcome_skipped = outcomes.get("skipped", 0)
-                if (
-                    outcome_completed + outcome_skipped > 0
-                    or completed + skipped == 0
-                ):
-                    completed = outcome_completed
-                    skipped = outcome_skipped
+            outcome_completed = outcomes.get("completed", 0)
+            outcome_skipped = outcomes.get("skipped", 0)
+            if outcome_completed + outcome_skipped > 0 or completed + skipped == 0:
+                completed = outcome_completed
+                skipped = outcome_skipped
 
         stored = completed + skipped
         if run is None:
@@ -938,12 +961,13 @@ class EmbeddingStore:
         actual_tokens = {"count": 0, "available_count": 0}
         if space_id is not None:
             token_row = self.connection.execute(
-                """
+                f"""
                 SELECT COALESCE(SUM(actual_tokens), 0) AS total,
                        COUNT(actual_tokens) AS available_count
                 FROM embeddings
                 WHERE embedding_space_id = ?
                   AND (? = '' OR last_seen_run_id = ?)
+                  {outcome_filter}
                 """,
                 (space_id, run_id, run_id),
             ).fetchone()
@@ -957,6 +981,7 @@ class EmbeddingStore:
             "valid_embeddings": max(0, space_rows - invalid_for_space),
             "storage_rows": space_rows,
             "completed_embeddings": completed,
+            "newly_generated_embeddings": completed,
             "skipped_embeddings": skipped,
             "failed_embeddings": failures,
             "pending_embeddings": pending,

@@ -12,10 +12,12 @@ from google.genai import errors
 from pydantic import SecretStr
 
 from github_graphrag.config import Settings
+from github_graphrag.embeddings import cli as cli_module
 from github_graphrag.embeddings import pipeline as pipeline_module
 from github_graphrag.embeddings.cli import _read_stats
 from github_graphrag.embeddings.client import (
     EmbeddingCancelledError,
+    EmbeddingQuotaPausedError,
     EmbeddingRequestError,
     EmbeddingResult,
     EmbeddingValidationError,
@@ -45,6 +47,32 @@ def _response(values=None, actual_tokens=None):
     return SimpleNamespace(
         embeddings=[SimpleNamespace(values=values or _unit_vector())],
         usage_metadata=usage,
+    )
+
+
+def _daily_quota_error(
+    metric="generativelanguage.googleapis.com/generate_requests_per_day",
+):
+    return errors.APIError(
+        429,
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded for this project.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaMetric": metric,
+                                "quotaId": "GenerateRequestsPerDayPerProject",
+                            }
+                        ],
+                    }
+                ],
+            }
+        },
     )
 
 
@@ -155,6 +183,9 @@ def test_settings_defaults_and_configurable_embedding_environment(monkeypatch):
     monkeypatch.setenv("GEMINI_EMBEDDING_MAX_RETRIES", "5")
     monkeypatch.setenv("GEMINI_EMBEDDING_REQUEST_TIMEOUT", "45")
     monkeypatch.setenv("GEMINI_EMBEDDING_MIN_REQUEST_INTERVAL", "0.25")
+    monkeypatch.setenv("GEMINI_EMBEDDING_RETRY_BACKOFF_BASE_SECONDS", "2")
+    monkeypatch.setenv("GEMINI_EMBEDDING_RETRY_BACKOFF_MAX_SECONDS", "8")
+    monkeypatch.setenv("GEMINI_EMBEDDING_QUOTA_PAUSE_EXIT_NONZERO", "true")
     settings = Settings(_env_file=None)
     assert settings.gemini_embedding_dimension == 512
     assert settings.embedding_dimension == 512
@@ -162,11 +193,17 @@ def test_settings_defaults_and_configurable_embedding_environment(monkeypatch):
     assert settings.gemini_embedding_max_retries == 5
     assert settings.gemini_embedding_request_timeout == 45
     assert settings.gemini_embedding_min_request_interval == 0.25
+    assert settings.gemini_embedding_retry_backoff_base_seconds == 2
+    assert settings.gemini_embedding_retry_backoff_max_seconds == 8
+    assert settings.gemini_embedding_quota_pause_exit_nonzero
 
     monkeypatch.delenv("GEMINI_EMBEDDING_DIMENSION")
     monkeypatch.setenv("EMBEDDING_DIMENSION", "768")
     assert Settings(_env_file=None).gemini_embedding_dimension == 768
-    assert Settings(_env_file=None, embedding_dimension=256).gemini_embedding_dimension == 256
+    assert (
+        Settings(_env_file=None, embedding_dimension=256).gemini_embedding_dimension
+        == 256
+    )
     assert Settings(_env_file=None).gemini_embedding_max_concurrency == 7
 
 
@@ -183,6 +220,12 @@ def test_settings_default_to_conservative_bounded_concurrency():
         Settings(_env_file=None, gemini_embedding_dimension=0)
     with pytest.raises(ValueError):
         Settings(_env_file=None, gemini_embedding_request_timeout=0)
+    with pytest.raises(ValueError):
+        Settings(
+            _env_file=None,
+            gemini_embedding_retry_backoff_max_seconds=0.5,
+            gemini_embedding_retry_backoff_base_seconds=1,
+        )
 
 
 def test_embedding_sdk_client_uses_timeout_without_hidden_retries(monkeypatch):
@@ -319,6 +362,109 @@ def test_final_rate_limit_error_preserves_retry_after_seconds():
     assert exc_info.value.status_code == 429
     assert exc_info.value.retry_after_seconds == 150
     assert exc_info.value.chunk_id == "chunk-429"
+
+
+@pytest.mark.parametrize(
+    ("metric", "scope"),
+    [
+        (
+            "generativelanguage.googleapis.com/generate_requests_per_day",
+            "daily_request_quota",
+        ),
+        (
+            "generativelanguage.googleapis.com/generate_tokens_per_day",
+            "daily_token_quota",
+        ),
+    ],
+)
+def test_daily_quota_error_is_classified_and_never_retried(metric, scope):
+    sdk_client = FakeClient([_daily_quota_error(metric), _response()])
+    coordinator = RateLimitCoordinator()
+    client = GeminiEmbeddingClient(
+        dimension=4,
+        max_retries=5,
+        client=sdk_client,
+        rate_limit_coordinator=coordinator,
+    )
+
+    with pytest.raises(EmbeddingRequestError) as exc_info:
+        client.embed_document("text", chunk_id="quota-chunk")
+
+    error = exc_info.value
+    assert error.daily_quota_exhausted
+    assert error.quota_scope == scope
+    assert error.status_code == 429
+    assert error.retryable is False
+    assert error.chunk_id == "quota-chunk"
+    assert coordinator.quota_exhausted
+    assert len(sdk_client.models.calls) == 1
+    with pytest.raises(EmbeddingQuotaPausedError):
+        client.embed_document("must not reach API")
+    assert len(sdk_client.models.calls) == 1
+
+
+def test_429_without_daily_quota_metadata_remains_temporary_rate_limit():
+    sdk_client = FakeClient(
+        [
+            errors.APIError(
+                429,
+                {
+                    "error": {
+                        "status": "RESOURCE_EXHAUSTED",
+                        "message": "Requests per minute limit exceeded.",
+                        "details": [
+                            {
+                                "quotaMetric": (
+                                    "generativelanguage.googleapis.com/"
+                                    "generate_requests_per_minute"
+                                )
+                            }
+                        ],
+                    }
+                },
+            ),
+            _response(),
+        ]
+    )
+    now = [0.0]
+    coordinator = RateLimitCoordinator(
+        clock=lambda: now[0],
+        wait=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    )
+    client = GeminiEmbeddingClient(
+        dimension=4,
+        max_retries=1,
+        client=sdk_client,
+        random_value=lambda low, high: 0,
+        rate_limit_coordinator=coordinator,
+    )
+
+    result = client.embed_document("text")
+
+    assert result.retry_count == 1
+    assert result.request_count == 2
+    assert not coordinator.quota_exhausted
+    assert len(sdk_client.models.calls) == 2
+
+
+def test_configurable_retry_backoff_caps_exponential_delay():
+    delays = []
+    client = GeminiEmbeddingClient(
+        dimension=4,
+        max_retries=3,
+        client=FakeClient(
+            [errors.APIError(503, {}), errors.APIError(503, {}), _response()]
+        ),
+        sleep=delays.append,
+        random_value=lambda low, high: 0,
+        retry_backoff_base_seconds=2,
+        retry_backoff_max_seconds=3,
+    )
+
+    result = client.embed_document("text")
+
+    assert result.retry_count == 2
+    assert delays == [2, 3]
 
 
 @pytest.mark.parametrize(
@@ -601,13 +747,14 @@ def test_legacy_database_migration_preserves_vectors_and_failure_history(tmp_pat
             4,
         )
         history = store.connection.execute(
-            "SELECT chunk_id, reason FROM embedding_failure_history"
+            "SELECT chunk_id, reason, quota_scope FROM embedding_failure_history"
         ).fetchone()
 
     assert reason is None
     assert existing == pytest.approx(vector, abs=1e-7)
     assert history["chunk_id"] == "failed-chunk"
     assert history["reason"] == "HTTP 429"
+    assert history["quota_scope"] is None
 
 
 def test_dry_run_streams_and_reports_without_creating_embedding_artifacts(tmp_path):
@@ -663,6 +810,191 @@ def test_pipeline_persists_vectors_and_incrementally_skips_unchanged_chunks(
     assert validation["integrity_check"] == "ok"
     assert validation["embedding_count"] == 2
     assert validation["duplicate_chunk_embeddings"] == 0
+    assert validation["valid"]
+
+
+def test_actual_token_report_excludes_vectors_skipped_in_the_current_run(tmp_path):
+    directory = tmp_path / "repo"
+    _write_chunks(directory, [_chunk("one")])
+    first = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(
+            dimension=4,
+            client=FakeClient([_response(actual_tokens=19)]),
+        ),
+        settings=_settings(),
+    ).run(directory)
+    second_client = FakeClient()
+    second = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(dimension=4, client=second_client),
+        settings=_settings(),
+    ).run(directory)
+
+    assert first["actual_tokens"] == {"count": 19, "available_count": 1}
+    assert second["skipped_embeddings"] == 1
+    assert second["actual_tokens"] == {"count": 0, "available_count": 0}
+    assert not second_client.models.calls
+
+
+def test_daily_quota_pauses_saves_checkpoint_and_resume_preserves_vectors(
+    tmp_path,
+):
+    directory = tmp_path / "repo"
+    chunks_path = _write_chunks(directory, [_chunk("existing")])
+    pipeline = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(dimension=4, client=FakeClient()),
+        settings=_settings(gemini_embedding_max_concurrency=1),
+    )
+    initial = pipeline.run(directory)
+    with sqlite3.connect(directory / "embeddings.sqlite3") as connection:
+        original_vector = connection.execute(
+            "SELECT vector_blob FROM embeddings WHERE chunk_id = 'existing'"
+        ).fetchone()[0]
+
+    chunks_path.write_text(
+        "\n".join(
+            json.dumps(record)
+            for record in (
+                _chunk("existing"),
+                _chunk("quota", content="daily quota failure"),
+                _chunk("pending", content="not submitted"),
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    quota_client = FakeClient([_daily_quota_error()])
+    paused = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(
+            dimension=4,
+            max_retries=5,
+            client=quota_client,
+        ),
+        settings=_settings(gemini_embedding_max_concurrency=1),
+    ).run(directory)
+
+    assert initial["embedding_space_id"] == paused["embedding_space_id"]
+    assert paused["run_status"] == "quota_exhausted"
+    assert paused["total_chunks"] == 3
+    assert paused["stored_embeddings"] == 1
+    assert paused["newly_generated_embeddings"] == 0
+    assert paused["skipped_embeddings"] == 1
+    assert paused["failed_embeddings"] == 1
+    assert paused["pending_embeddings"] == 1
+    assert paused["stale_embeddings"] == 0
+    assert paused["last_checkpoint"]["line_number"] == 3
+    assert paused["api_request_count"] == 1
+    assert len(quota_client.models.calls) == 1
+    with sqlite3.connect(directory / "embeddings.sqlite3") as connection:
+        quota_run = connection.execute(
+            """
+            SELECT status, api_request_count, retry_count, pending_embeddings
+            FROM embedding_runs ORDER BY started_at DESC LIMIT 1
+            """
+        ).fetchone()
+        failure = connection.execute(
+            """
+            SELECT quota_scope FROM embedding_failures
+            WHERE chunk_id = 'quota'
+            """
+        ).fetchone()
+        vector_after_pause = connection.execute(
+            "SELECT vector_blob FROM embeddings WHERE chunk_id = 'existing'"
+        ).fetchone()[0]
+    assert quota_run == ("quota_exhausted", 1, 0, 1)
+    assert failure == ("daily_request_quota",)
+    assert vector_after_pause == original_vector
+    failures_jsonl = [
+        json.loads(line)
+        for line in (directory / "embedding_failures.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert len(failures_jsonl) == 1
+    assert failures_jsonl[0]["quota_scope"] == "daily_request_quota"
+    stats = _read_stats(directory)
+    assert stats["statistics_source"] == "sqlite"
+    assert stats["run_status"] == "quota_exhausted"
+    assert stats["stored_embeddings"] == 1
+    assert stats["failed_embeddings"] == 1
+    assert stats["pending_embeddings"] == 1
+
+    recovery_client = FakeClient([_response(), _response()])
+    recovered = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(dimension=4, client=recovery_client),
+        settings=_settings(gemini_embedding_max_concurrency=1),
+    ).run(directory, resume=True)
+
+    assert recovered["resumed"]
+    assert recovered["run_status"] == "completed"
+    assert recovered["stored_embeddings"] == 3
+    assert recovered["newly_generated_embeddings"] == 2
+    assert recovered["skipped_embeddings"] == 1
+    assert recovered["failed_embeddings"] == 0
+    assert recovered["pending_embeddings"] == 0
+    assert len(recovery_client.models.calls) == 2
+    with sqlite3.connect(directory / "embeddings.sqlite3") as connection:
+        vectors = connection.execute(
+            "SELECT chunk_id, vector_blob FROM embeddings ORDER BY chunk_id"
+        ).fetchall()
+        active_failures = connection.execute(
+            "SELECT count(*) FROM embedding_failures"
+        ).fetchone()[0]
+        history = connection.execute(
+            "SELECT quota_scope FROM embedding_failure_history WHERE chunk_id = 'quota'"
+        ).fetchone()
+    assert len(vectors) == 3
+    assert vectors[0][0] == "existing"
+    assert vectors[0][1] == original_vector
+    assert active_failures == 0
+    assert history == ("daily_request_quota",)
+    assert pipeline.validate_stored_embeddings(directory)["valid"]
+
+
+def test_daily_quota_pause_finishes_already_inflight_successful_request(tmp_path):
+    directory = tmp_path / "repo"
+    _write_chunks(
+        directory,
+        [
+            _chunk("quota", content="daily quota failure"),
+            _chunk("success", content="inflight success"),
+            _chunk("pending", content="not submitted"),
+        ],
+    )
+    barrier = threading.Barrier(2)
+
+    class ConcurrentModels:
+        def __init__(self):
+            self.calls = []
+            self.lock = threading.Lock()
+
+        def embed_content(self, **kwargs):
+            with self.lock:
+                self.calls.append(kwargs)
+            barrier.wait(timeout=2)
+            if "daily quota failure" in kwargs["contents"]:
+                raise _daily_quota_error()
+            return _response()
+
+    models = ConcurrentModels()
+    result = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(
+            dimension=4,
+            max_retries=3,
+            client=SimpleNamespace(models=models),
+        ),
+        settings=_settings(gemini_embedding_max_concurrency=2),
+    ).run(directory)
+
+    assert result["run_status"] == "quota_exhausted"
+    assert result["newly_generated_embeddings"] == 1
+    assert result["failed_embeddings"] == 1
+    assert result["pending_embeddings"] == 1
+    assert len(models.calls) == 2
+    validation = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(dimension=4, client=FakeClient()),
+        settings=_settings(),
+    ).validate_stored_embeddings(directory)
+    assert validation["embedding_count"] == 1
     assert validation["valid"]
 
 
@@ -915,6 +1247,57 @@ def test_limited_processing_leaves_pending_chunks_and_resume_retries_failures(
     assert historical_failures == 1
 
 
+def test_max_api_calls_limits_submitted_requests(tmp_path):
+    directory = tmp_path / "repo"
+    _write_chunks(
+        directory,
+        [
+            _chunk("c1", content="chunk one"),
+            _chunk("c2", content="chunk two"),
+            _chunk("c3", content="chunk three"),
+        ],
+    )
+    client = FakeClient()
+    pipeline = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(dimension=4, client=client),
+        settings=_settings(gemini_embedding_max_concurrency=1),
+    )
+    result = pipeline.run(directory, max_api_calls=2)
+    assert result["run_status"] == "partial"
+    assert result["stored_embeddings"] == 2
+    assert len(client.models.calls) == 2
+
+
+def test_max_api_calls_with_resume_continues_from_checkpoint(tmp_path):
+    directory = tmp_path / "repo"
+    _write_chunks(
+        directory,
+        [
+            _chunk("c1", content="chunk one"),
+            _chunk("c2", content="chunk two"),
+            _chunk("c3", content="chunk three"),
+        ],
+    )
+    client1 = FakeClient()
+    pipeline1 = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(dimension=4, client=client1),
+        settings=_settings(gemini_embedding_max_concurrency=1),
+    )
+    result1 = pipeline1.run(directory, max_api_calls=1)
+    assert result1["stored_embeddings"] == 1
+    assert len(client1.models.calls) == 1
+
+    client2 = FakeClient()
+    pipeline2 = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(dimension=4, client=client2),
+        settings=_settings(gemini_embedding_max_concurrency=1),
+    )
+    result2 = pipeline2.run(directory, max_api_calls=1, resume=True)
+    assert result2["resumed"]
+    assert result2["stored_embeddings"] == 2
+    assert len(client2.models.calls) == 1
+
+
 def test_interrupted_run_resumes_from_persisted_successful_embeddings(tmp_path):
     directory = tmp_path / "repo"
     _write_chunks(directory, [_chunk("one"), _chunk("two")])
@@ -955,6 +1338,83 @@ def test_interrupted_run_resumes_from_persisted_successful_embeddings(tmp_path):
     assert resumed["skipped_embeddings"] == 1
     assert resumed["pending_embeddings"] == 0
     assert len(sdk_client.models.calls) == 1
+
+
+def test_resume_recovers_legacy_running_run_and_preserves_vector_checkpoint(
+    tmp_path,
+):
+    directory = tmp_path / "repo"
+    _write_chunks(directory, [_chunk("already-embedded")])
+    initial_client = FakeClient()
+    pipeline = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(dimension=4, client=initial_client),
+        settings=_settings(gemini_embedding_max_concurrency=1),
+    )
+    initial = pipeline.run(directory)
+    with sqlite3.connect(directory / "embeddings.sqlite3") as connection:
+        original_vector = connection.execute(
+            "SELECT vector_blob FROM embeddings WHERE chunk_id = ?",
+            ("already-embedded",),
+        ).fetchone()[0]
+        connection.execute(
+            """
+            UPDATE embedding_runs
+            SET status = 'running', api_request_count = 17, retry_count = 6,
+                last_line_number = 1, pending_embeddings = 0
+            WHERE run_id = ?
+            """,
+            (initial["run_id"],),
+        )
+
+    resume_client = FakeClient()
+    resumed = EmbeddingPipeline(
+        client=GeminiEmbeddingClient(dimension=4, client=resume_client),
+        settings=_settings(gemini_embedding_max_concurrency=1),
+    ).run(directory, resume=True)
+
+    with sqlite3.connect(directory / "embeddings.sqlite3") as connection:
+        old_run = connection.execute(
+            """
+            SELECT status, api_request_count, retry_count, last_line_number,
+                   pending_embeddings
+            FROM embedding_runs WHERE run_id = ?
+            """,
+            (initial["run_id"],),
+        ).fetchone()
+        new_run = connection.execute(
+            """
+            SELECT resumed_from_run_id, status, completed_embeddings,
+                   skipped_embeddings, failed_embeddings, pending_embeddings,
+                   api_request_count, retry_count
+            FROM embedding_runs WHERE run_id = ?
+            """,
+            (resumed["run_id"],),
+        ).fetchone()
+        rows = connection.execute(
+            "SELECT count(*), min(vector_blob) FROM embeddings "
+            "WHERE chunk_id = 'already-embedded'"
+        ).fetchone()
+
+    assert resumed["resumed"]
+    assert resumed["run_id"] != initial["run_id"]
+    assert resumed["embedding_space_id"] == initial["embedding_space_id"]
+    assert resumed["source_chunk_manifest_hash"] == initial["source_chunk_manifest_hash"]
+    assert old_run == ("interrupted", 17, 6, 1, 0)
+    assert new_run == (
+        initial["run_id"],
+        "completed",
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+    )
+    assert resumed["stored_embeddings"] == 1
+    assert resumed["skipped_embeddings"] == 1
+    assert resumed["api_request_count"] == 0
+    assert not resume_client.models.calls
+    assert rows == (1, original_vector)
 
 
 def test_keyboard_interrupt_marks_run_and_manifest_interrupted(tmp_path):
@@ -1278,3 +1738,49 @@ def test_cli_exposes_required_embedding_operations():
     assert args.stats
     args = parser.parse_args(["--repository", "processed", "--validate-stored"])
     assert args.validate_stored
+
+
+def test_cli_reports_daily_quota_pause_and_respects_exit_configuration(
+    monkeypatch,
+    capsys,
+):
+    class PausedPipeline:
+        def __init__(self):
+            pass
+
+        def run(self, *args, **kwargs):
+            return {
+                "run_status": "quota_exhausted",
+                "total_chunks": 4,
+                "stored_embeddings": 2,
+                "newly_generated_embeddings": 1,
+                "skipped_embeddings": 1,
+                "failed_embeddings": 1,
+                "pending_embeddings": 1,
+                "api_request_count": 1,
+                "actual_tokens": {"count": 10, "available_count": 1},
+                "retry_count": 0,
+                "effective_concurrency": 1,
+                "last_checkpoint": {"line_number": 3},
+                "model_name": "gemini-embedding-2",
+                "output_dimension": 1536,
+            }
+
+    monkeypatch.setattr(cli_module, "EmbeddingPipeline", PausedPipeline)
+    monkeypatch.setattr(
+        cli_module,
+        "get_settings",
+        lambda: SimpleNamespace(gemini_embedding_quota_pause_exit_nonzero=True),
+    )
+
+    exit_code = cli_module.main(["--repository", "processed", "--resume"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 75
+    assert "GEMINI DAILY QUOTA EXHAUSTED" in captured.err
+    assert "Embedding pipeline paused safely." in captured.err
+    assert "Valid embeddings: 2" in captured.err
+    assert "No existing embeddings were deleted." in captured.err
+    report = json.loads(captured.out)
+    assert report["run_status"] == "quota_exhausted"
+    assert report["actual_tokens"]["count"] == 10
