@@ -1,19 +1,18 @@
 {
   "actual_tokens": {
-    "available_count": 271,
-    "count": 96283
+    "available_count": 5,
+    "count": 569
   },
-  "api_request_count": 417,
+  "api_request_count": 5,
   "code_chunks": 1887,
-  "completed_embeddings": 266,
-  "completion_time": null,
+  "completed_embeddings": 5,
+  "completion_time": "2026-12-15T08:06:00.154175+00:00",
   "corrupt_existing_records_regenerated": 0,
   "document_format_version": "1",
   "documentation_chunks": 521,
   "duplicate_chunk_ids": 0,
-  "duplicate_embeddings": 0,
-  "duration_seconds": 121.96828689999893,
-  "effective_concurrency": null,
+  "duration_seconds": 11.765639,
+  "effective_concurrency": 1,
   "embedding_space_id": "33f7fd753f190572a9522e0e542bb8fca583ca42b9cd7f88cd728126d0603f70",
   "estimated_token_distribution": {
     "0-256": 1910,
@@ -22,12 +21,10 @@
     "513-1024": 133
   },
   "estimated_tokens": 396175,
-  "failed_embeddings": 32,
+  "failed_embeddings": 27,
   "force_rebuild": false,
   "formatted_estimated_tokens": 461957,
-  "integrity_check": "ok",
   "invalid_records": 0,
-  "invalid_vectors": 0,
   "languages": {
     "bash": 1,
     "batch": 62,
@@ -42,63 +39,22 @@
   "largest_chunk_id": "d5afefab270df6fca8b6e104dc41a7da20963596369b7e2cbdcd878b562a0b3f",
   "largest_estimated_tokens": 1169,
   "last_checkpoint": {
-    "line_number": 303,
-    "updated_at": "2026-12-11T02:42:19.274697+00:00"
+    "line_number": 2408,
+    "updated_at": "2026-12-15T08:06:00.129512+00:00"
   },
-  "latest_run_status": "running",
-  "manifest_discrepancy": {
-    "detected": true,
-    "fields": {
-      "api_request_count": {
-        "database": 417,
-        "manifest": 0
-      },
-      "completed_embeddings": {
-        "database": 266,
-        "manifest": 0
-      },
-      "duplicate_embeddings": {
-        "database": 0,
-        "manifest": null
-      },
-      "failed_embeddings": {
-        "database": 32,
-        "manifest": 0
-      },
-      "pending_embeddings": {
-        "database": 2105,
-        "manifest": 2403
-      },
-      "retry_count": {
-        "database": 119,
-        "manifest": 0
-      },
-      "run_status": {
-        "database": "running",
-        "manifest": "partial"
-      },
-      "stored_embeddings": {
-        "database": 271,
-        "manifest": 5
-      },
-      "valid_embeddings": {
-        "database": 271,
-        "manifest": null
-      }
-    }
-  },
-  "min_request_interval_seconds": null,
+  "min_request_interval_seconds": 0.0,
   "model_name": "gemini-embedding-2",
+  "newly_generated_embeddings": 5,
   "output_dimension": 1536,
   "oversized_chunks": 0,
-  "pending_embeddings": 2105,
+  "pending_embeddings": 2207,
   "query_format_version": "1",
   "repository_id": "pallets__flask-a91ba02537",
-  "resumed": false,
-  "retry_count": 119,
-  "run_id": "d0923814-476f-4457-b456-10c39cb779b6",
-  "run_status": "running",
-  "skipped_embeddings": 5,
+  "resumed": true,
+  "retry_count": 0,
+  "run_id": "7dd398f3-387f-4a6d-b7d4-6f320c817170",
+  "run_status": "partial_with_errors",
+  "skipped_embeddings": 169,
   "source_chunk_manifest_hash": "80ef8ef20015a6564114a7009b7c9de989dfd4f0ac406b5f466e8dbe3b69e749",
   "source_estimates_present": 2408,
   "source_types": {
@@ -108,12 +64,11 @@
   "stale_content_changes": 0,
   "stale_embeddings": 0,
   "stale_embeddings_marked": 0,
-  "start_time": "2026-12-11T02:40:17.306358+00:00",
-  "statistics_source": "sqlite",
-  "storage_rows": 271,
-  "storage_size_bytes": 2387968,
-  "stored_embeddings": 271,
+  "start_time": "2026-12-15T08:05:48.372406+00:00",
+  "storage_rows": 276,
+  "storage_size_bytes": 2473984,
+  "stored_embeddings": 174,
   "total_chunks": 2408,
-  "valid_embeddings": 271,
+  "valid_embeddings": 174,
   "valid_unique_chunks": 2408
 }
