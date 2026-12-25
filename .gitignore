@@ -7,4 +7,17 @@ __pycache__/
 
 data/repositories/
 data/cache/
+data/processed/*/chunks.jsonl
+data/processed/*/entities.jsonl
+data/processed/*/relationships.jsonl
+data/processed/*/nodes.jsonl
+data/processed/*/edges.jsonl
+data/processed/*/embedding_failures.jsonl
+data/processed/*/file_manifest.json
+data/processed/*/embedding_manifest.json
+data/processed/*/report.json
+data/processed/*/graph_report.json
+data/processed/*/*.sqlite3
+data/processed/*/*.sqlite
+data/processed/*/*.db
 .vscode/

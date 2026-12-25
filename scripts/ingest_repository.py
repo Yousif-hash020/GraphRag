@@ -1,12 +1,11 @@
 
 import argparse
 
-from github_graphrag.ingestion.github_loader import (
-    clone_repository,
-)
-
 from github_graphrag.ingestion.file_scanner import (
     scan_repository_report,
+)
+from github_graphrag.ingestion.github_loader import (
+    clone_repository,
 )
 
 

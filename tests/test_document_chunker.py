@@ -1,12 +1,10 @@
 
 from pathlib import Path
-import sys
 
 from github_graphrag.parsing.document_chunker import (
     chunk_document_file,
     chunk_document_text,
 )
-
 
 REPOSITORY = Path(
     "data/repositories/pallets__flask-a91ba02537"

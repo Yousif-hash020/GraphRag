@@ -3,7 +3,6 @@ from pathlib import Path
 
 from tree_sitter_language_pack import detect_language_from_path
 
-
 # Documentation will be processed separately as text.
 DOCUMENTATION_EXTENSIONS = {
     ".md",

@@ -12,7 +12,6 @@ from git.exc import (
     NoSuchPathError,
 )
 
-
 # Project root directory
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -103,7 +102,48 @@ def clone_repository(repository_url: str) -> Path:
                     "Existing repository URL does not match."
                 )
 
-            print("Repository already exists. Reusing clone.")
+            if existing_repo.is_dirty(untracked_files=True, submodules=True):
+                raise RuntimeError(
+                    "Existing repository has uncommitted or untracked changes; "
+                    "synchronization was stopped to preserve them."
+                )
+
+            if existing_repo.head.is_detached:
+                raise RuntimeError(
+                    "Existing repository is checked out at a detached revision; "
+                    "check out a branch tracking origin before synchronizing."
+                )
+
+            branch = existing_repo.active_branch
+            tracking_branch = branch.tracking_branch()
+            if tracking_branch is None:
+                raise RuntimeError(
+                    f"Branch '{branch.name}' has no upstream; configure a "
+                    "branch tracking origin before synchronizing."
+                )
+            if tracking_branch.remote_name != "origin":
+                raise RuntimeError(
+                    f"Branch '{branch.name}' tracks remote "
+                    f"'{tracking_branch.remote_name}', not origin."
+                )
+
+            try:
+                existing_repo.remotes.origin.fetch()
+            except (GitCommandError, OSError) as exc:
+                raise RuntimeError(
+                    f"Could not fetch updates for existing repository: {exc}"
+                ) from exc
+
+            try:
+                existing_repo.git.merge("--ff-only", tracking_branch.name)
+            except GitCommandError as exc:
+                raise RuntimeError(
+                    f"Could not fast-forward branch '{branch.name}' to "
+                    f"'{tracking_branch.name}'; local and remote histories "
+                    "may have diverged. No local changes were discarded."
+                ) from exc
+
+            print("Repository synchronized with origin.")
 
             return local_path
 

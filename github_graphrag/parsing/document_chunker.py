@@ -1,10 +1,8 @@
 
 import hashlib
 import re
-
 from dataclasses import dataclass
 from pathlib import Path
-
 
 # ============================================================
 # 1. DOCUMENT CHUNK MODEL
@@ -292,28 +290,19 @@ def detect_headings(
                 valid_heading = False
                 level = 0
 
-                if document_format == "markdown":
+                if (
+                    document_format == "markdown"
+                    and adornment in {"=", "-"}
+                ):
+                    valid_heading = True
+                    level = 1 if adornment == "=" else 2
 
-                    if adornment in {"=", "-"}:
-
-                        valid_heading = True
-
-                        level = (
-                            1 if adornment == "=" else 2
-                        )
-
-                elif document_format == "rst":
-
-                    if (
-                        len(lines[index + 1].strip())
-                        >= len(title)
-                    ):
-
-                        valid_heading = True
-
-                        level = RST_ADORNMENTS[
-                            adornment
-                        ]
+                elif (
+                    document_format == "rst"
+                    and len(lines[index + 1].strip()) >= len(title)
+                ):
+                    valid_heading = True
+                    level = RST_ADORNMENTS[adornment]
 
                 if valid_heading:
 

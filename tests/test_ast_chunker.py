@@ -1,12 +1,11 @@
 
 from pathlib import Path
 
-from github_graphrag.parsing.parser import parse_file
-from github_graphrag.parsing.entity_extractor import extract_entities
-
 from github_graphrag.chunking.ast_chunker import (
     chunk_code_file,
 )
+from github_graphrag.parsing.entity_extractor import extract_entities
+from github_graphrag.parsing.parser import parse_file
 
 
 def test_flask_code_chunking():

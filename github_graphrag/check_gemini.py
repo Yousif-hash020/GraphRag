@@ -1,8 +1,8 @@
 
 from google.genai import types
 
-from github_graphrag.config import get_settings
 from github_graphrag.clients.gemini import get_gemini_client
+from github_graphrag.config import get_settings
 
 
 def main():

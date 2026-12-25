@@ -1,20 +1,16 @@
 
 from pathlib import Path
 
-from github_graphrag.parsing.parser import parse_file
-from github_graphrag.parsing.entity_extractor import extract_entities
-
 from github_graphrag.chunking.ast_chunker import chunk_code_file
-
-from github_graphrag.parsing.document_chunker import (
-    chunk_document_file,
-)
-
 from github_graphrag.chunking.unified_chunk import (
     combine_chunks,
     get_chunk_statistics,
 )
-
+from github_graphrag.parsing.document_chunker import (
+    chunk_document_file,
+)
+from github_graphrag.parsing.entity_extractor import extract_entities
+from github_graphrag.parsing.parser import parse_file
 
 REPOSITORY = Path(
     "data/repositories/pallets__flask-a91ba02537"
